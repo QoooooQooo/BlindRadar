@@ -119,6 +119,8 @@ enum VoiceIntent: Equatable {
     case listSpatialCatalog
     /// 找XX：优先查已绑定的 3D 锚点直导，未命中则实时视觉寻物 + 避障
     case findObject(targetName: String)
+    /// 找物指令未命中有效居家词库（如“找什么”、“找东西”）→ 礼貌反问，绝不瞎搜
+    case clarifySearchTarget
     /// 查最近 10 分钟时空记忆（如“刚才有没有看到剪刀”、“两分钟内有没有水杯”）
     case recallMemory(targetName: String)
     /// 读XX：离线原图高清 OCR + 大模型整理

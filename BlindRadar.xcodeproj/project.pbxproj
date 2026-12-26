@@ -12,6 +12,8 @@
 		4B6DA80DA7D7D0BE37C83906 /* ARCameraPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D38AF719603ADE644D48110 /* ARCameraPreviewView.swift */; };
 		530F99F0CE793038764AD520 /* BlindRadarViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0ADC5FC0DBB18FD325B5989 /* BlindRadarViewModel.swift */; };
 		5CB8246A839494A1BCA513FD /* TextOCREngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FF000D4EBE2EB59294F0E41 /* TextOCREngine.swift */; };
+		D4E5F60718293A4B5C6D7E8F /* GeometricPriorGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F60718293A4B5C6D7E8F90 /* GeometricPriorGate.swift */; };
+		F60718293A4B5C6D7E8F90A1 /* DatasetRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0718293A4B5C6D7E8F90A1B2 /* DatasetRecorder.swift */; };
 		B2C3D4E5F60718293A4B5C6D /* SpatialMemoryBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */; };
 		702CB1433F11C7D84EAAD3B2 /* MLXFastVLMProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */; };
 		C3D4E5F60718293A4B5C6D7E /* SpatialRadarMinimapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C4B5A60718293A4B5C6D7F /* SpatialRadarMinimapView.swift */; };
@@ -45,6 +47,8 @@
 		62875CBCC0AAF2B0D4CB5860 /* ARCameraEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARCameraEngine.swift; sourceTree = "<group>"; };
 		6BB2805671745ED218C4CC31 /* ChineseObjectMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChineseObjectMap.swift; sourceTree = "<group>"; };
 		7FF000D4EBE2EB59294F0E41 /* TextOCREngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextOCREngine.swift; sourceTree = "<group>"; };
+		E5F60718293A4B5C6D7E8F90 /* GeometricPriorGate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeometricPriorGate.swift; sourceTree = "<group>"; };
+		0718293A4B5C6D7E8F90A1B2 /* DatasetRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatasetRecorder.swift; sourceTree = "<group>"; };
 		85A6D51F79DB3A241DBEE71C /* DetectedItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetectedItem.swift; sourceTree = "<group>"; };
 		E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialMemoryBuffer.swift; sourceTree = "<group>"; };
 		88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXFastVLMProvider.swift; sourceTree = "<group>"; };
@@ -151,6 +155,8 @@
 				53D4153FA756A4845336D0F8 /* FrameSource.swift */,
 				62875CBCC0AAF2B0D4CB5860 /* ARCameraEngine.swift */,
 				7FF000D4EBE2EB59294F0E41 /* TextOCREngine.swift */,
+				E5F60718293A4B5C6D7E8F90 /* GeometricPriorGate.swift */,
+				0718293A4B5C6D7E8F90A1B2 /* DatasetRecorder.swift */,
 			);
 			path = Vision;
 			sourceTree = "<group>";
@@ -249,6 +255,8 @@
 				BCE229F55EDC463C91D3408F /* FrameSource.swift in Sources */,
 				A01903D0070ABEDF925F040D /* ARCameraEngine.swift in Sources */,
 				5CB8246A839494A1BCA513FD /* TextOCREngine.swift in Sources */,
+				D4E5F60718293A4B5C6D7E8F /* GeometricPriorGate.swift in Sources */,
+				F60718293A4B5C6D7E8F90A1 /* DatasetRecorder.swift in Sources */,
 				A609F2B350DA9EE7ABB23AFA /* SceneQAProvider.swift in Sources */,
 				B2C3D4E5F60718293A4B5C6D /* SpatialMemoryBuffer.swift in Sources */,
 				702CB1433F11C7D84EAAD3B2 /* MLXFastVLMProvider.swift in Sources */,

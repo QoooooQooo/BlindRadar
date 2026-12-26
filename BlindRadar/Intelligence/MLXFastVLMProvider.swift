@@ -918,12 +918,12 @@ final class MLXFastVLMProvider: SceneQAProvider {
         guard let croppedImage = prepareCroppedVLMImage(
             from: pixelBuffer,
             normalizedRect: normalizedRect,
-            targetLongSide: 384,
+            targetLongSide: 320,
             applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround
         ) else { return nil }
 
-        // 第一步：完全不诱导，客观问画面中央物体究竟是什么、里面装了什么
-        let prompt = "请只看这张特写图，客观回答：画面主体是什么物品？如果它是箱子/桶/容器，里面装着什么（食物零食、生活杂物、还是垃圾/垃圾袋）？用不超过18字的简短中文直接回答。"
+        // P0.6 极速无诱导命名验真（320px + maxTokens: 12，~0.25~0.35s 极速返回，且保留反迎合能力！）
+        let prompt = "只看图中央主体，用2到6个汉字说出它是什么物体（若是箱或桶说明装的什么，如帆布鞋、鞋盒、零食箱、垃圾桶、灯开关），禁废话。"
 
         let start = CFAbsoluteTimeGetCurrent()
         defer { MLX.Memory.clearCache() }
@@ -937,14 +937,14 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "" }
 
-                let params = GenerateParameters(maxTokens: 32, temperature: 0.1)
+                let params = GenerateParameters(maxTokens: 12, temperature: 0.05)
                 var text = ""
                 let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: ctx)
                 for try await gen in stream {
                     guard let chunk = gen.chunk else { continue }
                     if chunk.contains("<think>") || chunk.contains("</think>") { continue }
                     text += chunk
-                    if text.count >= 28 { break }
+                    if text.count >= 10 || chunk.contains("。") || chunk.contains("\n") { break }
                 }
                 return Self.stripThinkingTags(text)
             }
@@ -971,14 +971,21 @@ final class MLXFastVLMProvider: SceneQAProvider {
         guard !d.isEmpty else { return false }
 
         if target.contains("垃圾桶") {
-            let rejectWords = ["收纳箱", "整理箱", "储物箱", "保鲜盒", "塑料箱", "木质箱", "木箱", "纸箱", "快递箱", "塑料袋", "包装袋", "饮料瓶", "可乐", "瓶装", "食品", "食物", "零食", "水果", "蔬菜", "饮料", "篮子", "菜篮", "筐"]
-            if rejectWords.contains(where: { d.contains($0) }) && !d.contains("垃圾桶") && !d.contains("垃圾袋") {
+            let rejectWords = ["收纳箱", "整理箱", "储物箱", "保鲜盒", "塑料箱", "木质箱", "木箱", "纸箱", "快递箱", "鞋盒", "塑料袋", "包装袋", "饮料瓶", "可乐", "瓶装", "食品", "食物", "零食", "水果", "蔬菜", "饮料", "篮子", "菜篮", "筐"]
+            if rejectWords.contains(where: { d.contains($0) }) && !d.contains("垃圾桶") && !d.contains("垃圾箱") && !d.contains("废纸篓") {
                 return false
             }
-            return d.contains("垃圾桶") || d.contains("垃圾箱") || d.contains("废纸篓") || d.contains("垃圾袋") || d.contains("垃圾")
+            // P0.2：必须明确出现容器词（桶/箱/篓），绝不把散落塑料袋或“垃圾”两字当成垃圾桶！
+            return d.contains("垃圾桶") || d.contains("垃圾箱") || d.contains("废纸篓")
+                || (d.contains("垃圾") && (d.contains("桶") || d.contains("篓") || d.contains("箱")))
         }
 
         if target.contains("鞋") {
+            // P0.2：明确排除鞋盒/鞋柜/鞋架/鞋拔/鞋垫等包含“鞋”字的非鞋子物体！
+            let shoeRejects = ["鞋盒", "鞋柜", "鞋架", "鞋拔", "鞋垫", "纸盒", "纸箱", "快递盒", "桌子", "电话", "塑料袋", "收纳箱"]
+            if shoeRejects.contains(where: { d.contains($0) }) {
+                return false
+            }
             return d.contains("鞋") || d.contains("靴") || d.contains("拖") || d.contains("shoe") || d.contains("slipper") || d.contains("sneaker")
         }
 

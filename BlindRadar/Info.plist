@@ -22,6 +22,10 @@
 	<string>1</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>LSSupportsOpeningDocumentsInPlace</key>
+	<true/>
 	<key>NSCameraUsageDescription</key>
 	<string>需要使用摄像头进行实时物体识别与 LiDAR 深度测距，辅助视障用户定位物品和感知环境。</string>
 	<key>NSMicrophoneUsageDescription</key>

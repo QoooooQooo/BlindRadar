@@ -24,6 +24,8 @@ struct CameraFramePacket {
     let meanLuma: Float
     /// 快速采样亮度方差（用于检测手指遮挡镜头）
     let lumaVariance: Float
+    /// ARKit ARPlaneAnchor 实测真实地面高度 Y（世界坐标系米；nil 表示尚未检出地面平面）
+    let floorY: Float?
 
     var hasLiDAR: Bool { depthMap != nil }
 }

@@ -154,7 +154,7 @@ struct ContentView: View {
                 VStack(spacing: 5) {
                     topStatusBar
                     vlmSwitcherBar
-                    if vm.showARAnchors || vm.isSceneMappingEnabled || vm.activeSearchTarget != nil {
+                    if vm.showARAnchors || vm.isSceneMappingEnabled || vm.activeSearchTarget != nil || vm.isRecordingDataset {
                         camera3DCoordinateHUD
                     }
                     safetyBanners
@@ -387,14 +387,23 @@ struct ContentView: View {
 
     private var camera3DCoordinateHUD: some View {
         HStack(spacing: 6) {
-            Text(String(format: "🧭 镜头 X%+.2f Y%+.2f Z%+.2fm", vm.cameraWorldPos.x, vm.cameraWorldPos.y, vm.cameraWorldPos.z))
+            Text(String(format: "🧭 X%+.2f Y%+.2f Z%+.2f", vm.cameraWorldPos.x, vm.cameraWorldPos.y, vm.cameraWorldPos.z))
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundColor(.cyan)
-            Text(String(format: "航%+.0f° 仰%+.0f°", vm.cameraYawDeg, vm.cameraPitchDeg))
+            Text(String(format: "航%+.0f°仰%+.0f°", vm.cameraYawDeg, vm.cameraPitchDeg))
                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                 .foregroundColor(.yellow)
             Spacer(minLength: 2)
-            Text(String(format: "📦%d格 σ%.2f", vm.voxelNodes.count, vm.avgVoxelStdDevM))
+            if let fy = vm.detectedFloorY {
+                Text(String(format: "地%+.2fm", fy))
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.green)
+            } else {
+                Text("地--")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.orange)
+            }
+            Text(String(format: "📦%d", vm.voxelNodes.count))
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundColor(.mint)
         }
@@ -487,24 +496,24 @@ struct ContentView: View {
         .cornerRadius(11)
     }
 
-    // MARK: - 换视角播报 + 模型状态切换条（小按钮紧凑版）
+    // MARK: - 换视角播报 + 原始数据采集 + 模型状态切换条（Phase 0 P0.7 隐藏重型手动建图入口，P0.8 接入原始数据采集）
 
     private var vlmSwitcherBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
                 Button {
-                    vm.toggleSceneMapping()
+                    vm.toggleDatasetRecording()
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: vm.isSceneMappingEnabled ? "stop.circle.fill" : "text.viewfinder")
+                        Image(systemName: vm.isRecordingDataset ? "record.circle.fill" : "camera.shutter.button")
                             .font(.system(size: 10, weight: .bold))
-                        Text(vm.isSceneMappingEnabled ? "建图中(\(vm.voxelNodes.count)格)" : "📝 3D建图")
+                        Text(vm.isRecordingDataset ? "⏹ 采集中(\(vm.recordedDatasetFrames))" : "📸 采集")
                             .font(.system(size: 10, weight: .bold))
                     }
-                    .foregroundColor(vm.isSceneMappingEnabled ? .black : .white)
+                    .foregroundColor(.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
-                    .background(vm.isSceneMappingEnabled ? Color.green : Color.teal.opacity(0.92))
+                    .background(vm.isRecordingDataset ? Color.red : Color.teal.opacity(0.90))
                     .cornerRadius(8)
                 }
 
@@ -762,6 +771,9 @@ struct ContentView: View {
                     }
                     quickChip(title: "找开关", icon: "lightswitch.on", color: .yellow) {
                         vm.startSearch(targetChinese: "灯开关")
+                    }
+                    quickChip(title: "找鞋子", icon: "shoeprints.fill", color: .orange) {
+                        vm.startSearch(targetChinese: "鞋子")
                     }
                     quickChip(title: "找插座", icon: "poweroutlet.type.b.fill", color: .indigo) {
                         vm.startSearch(targetChinese: "插座")

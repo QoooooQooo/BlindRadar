@@ -49,6 +49,9 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var cameraWorldPos = SIMD3<Float>(0, 0, 0)
     @Published var cameraYawDeg: Float = 0
     @Published var cameraPitchDeg: Float = 0
+    @Published var detectedFloorY: Float? = nil
+    @Published var isRecordingDataset: Bool = false
+    @Published var recordedDatasetFrames: Int = 0
     @Published var avgVoxelStdDevM: Float = 0
     @Published var latestCameraTransform: simd_float4x4 = matrix_identity_float4x4
     @Published var minimapUserPosXZ = SIMD2<Float>(0, 0)
@@ -90,6 +93,26 @@ final class BlindRadarViewModel: ObservableObject {
     private let mlxQA = MLXFastVLMProvider()
     private let cloudQA = CloudVLMProvider()
     private let spatialMemory = SpatialMemoryBuffer()
+    private let datasetRecorder = DatasetRecorder()
+
+    /// Phase 0 (F10): 合并 ARKit 后台队列到主线程的帧派发，避免主线程瞬时繁忙时积压多帧 ARFrame 卡死相机池
+    private final class FrameDispatchGate {
+        private let lock = NSLock()
+        private var pending = false
+        func tryAcquire() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if pending { return false }
+            pending = true
+            return true
+        }
+        func release() {
+            lock.lock()
+            pending = false
+            lock.unlock()
+        }
+    }
+    private let frameDispatchGate = FrameDispatchGate()
 
     // MARK: - 60FPS Vision 光流追踪器（零 YOLO，专门接力 Qwen3-VL-2B 的精确锁定框）
     private let trackQueue = DispatchQueue(label: "com.jack.blindradar.visionTrack", qos: .userInteractive)
@@ -228,12 +251,39 @@ final class BlindRadarViewModel: ObservableObject {
 
     func stop() {
         UIApplication.shared.isIdleTimerDisabled = false
+        if isRecordingDataset {
+            _ = datasetRecorder.stopSession()
+            isRecordingDataset = false
+        }
         stopLiveLoop()
         volumeController.stop()
         voiceEngine.stopListening()
         radarEngine.stop()
         cameraEngine.stop()
         speechEngine.stop()
+    }
+
+    /// Phase 0 (P0.8): 切换原始无标注居家数据集采集（2FPS 1280px JPEG + 6DoF 位姿/内参/floorY JSON + 深度）
+    func toggleDatasetRecording() {
+        if isRecordingDataset {
+            let res = datasetRecorder.stopSession()
+            isRecordingDataset = false
+            recordedDatasetFrames = res.frameCount
+            radarEngine.playSwitchCue()
+            let folder = res.folderName ?? "Dataset"
+            assistantMessage = "📦 采集已停止：共保存 \(res.frameCount) 帧到 文件/盲人雷达/Dataset/\(folder)"
+            speechEngine.speak("采集结束，已保存\(res.frameCount)帧原始数据。", interrupt: true)
+        } else {
+            guard let sid = datasetRecorder.startSession() else {
+                assistantMessage = "⚠️ 手机剩余存储不足（需 >= 800MB），无法开始数据集采集"
+                return
+            }
+            isRecordingDataset = true
+            recordedDatasetFrames = 0
+            radarEngine.playLockChime()
+            assistantMessage = "📸 原始数据集采集中（2FPS · 1280px+深度+位姿）：\(sid)"
+            speechEngine.speak("开始采集原始画面，请缓慢走遍房间各个角落。", interrupt: true)
+        }
     }
 
     // MARK: - 模型管理
@@ -875,44 +925,35 @@ final class BlindRadarViewModel: ObservableObject {
         guard activeSearchTarget == target, !isListening else { return }
         lastQwenVerifyTime = Date()
 
-        // 只有在【静止稳镜】且【无地图自由盲搜】或【远距引导低分未命中】时，才按需升级为等效 1536px 切片深扫，
-        // 绝不在用户行走导航纠偏时用 3 块高分切片卡死实时性！
+        // Phase 0 (P0.6): 砍掉原先 3 块串行 640px 切片（耗时 6~12 秒），改为最多 1 块定向单区放大（~1.1 秒）！
         let isFarOpenView = (zoneDepth.centerMeters == nil) || (zoneDepth.centerMeters! >= 1.45)
-        let shouldEscalateTo1536 = !res.found
+        let shouldEscalateToFarZoom = !res.found
             && lockedVisualTarget == nil
             && isFarOpenView
             && currentAngularSpeedDegPerSec <= 10.0
             && (!isNavDriftCorrectionMode || guidedAnchorFacingMissCount >= 1)
-        if shouldEscalateTo1536 {
-            let isLowFloorTarget = ["鞋", "拖", "秤", "称", "垃圾桶", "大桶", "桶装", "水桶", "插座"].contains(where: { target.contains($0) })
-            let yStart: CGFloat = isLowFloorTarget ? 0.48 : 0.22
-            let farTiles: [(name: String, rect: CGRect)] = [
-                ("1536左区", CGRect(x: 0.02, y: yStart, width: 0.42, height: 0.46)),
-                ("1536中区", CGRect(x: 0.29, y: yStart, width: 0.42, height: 0.46)),
-                ("1536右区", CGRect(x: 0.56, y: yStart, width: 0.42, height: 0.46))
-            ]
-            let tileSide: CGFloat = (mlxQA.availableMemoryMB < 400 || isThermalPowerSaverActive) ? 512 : 640
-            for tile in farTiles {
-                guard activeSearchTarget == target, !isListening else { return }
-                let freshBuf = (latestPacket ?? packet).pixelBuffer
-                lastDynamicResTag = "🔭 等效1536·\(tile.name)"
-                assistantMessage = "🔭 正在等效 1536px 远景深扫（\(tile.name)）寻找「\(target)」..."
-                mlxQA.releaseMemoryCache()
+        if shouldEscalateToFarZoom {
+            let isLowFloorTarget = GeometricPriorGate.isFloorCategory(target) || target.contains("插座")
+            let yStart: CGFloat = isLowFloorTarget ? 0.46 : 0.22
+            let singleTile = CGRect(x: 0.14, y: yStart, width: 0.72, height: 0.44)
+            let tileSide: CGFloat = (mlxQA.availableMemoryMB < 400 || isThermalPowerSaverActive) ? 448 : 544
+            let freshBuf = (latestPacket ?? packet).pixelBuffer
+            lastDynamicResTag = "🔭 远景单区(\(Int(tileSide))px)"
+            assistantMessage = "🔭 正在远景单区局部放大寻找「\(target)」..."
+            mlxQA.releaseMemoryCache()
 
-                isAnsweringScene = true
-                let zoomedRes = await mlxQA.groundTargetInRegion(
-                    target: target,
-                    regionRect: tile.rect,
-                    pixelBuffer: freshBuf,
-                    imageLongSide: tileSide
-                )
-                isAnsweringScene = false
+            isAnsweringScene = true
+            let zoomedRes = await mlxQA.groundTargetInRegion(
+                target: target,
+                regionRect: singleTile,
+                pixelBuffer: freshBuf,
+                imageLongSide: tileSide
+            )
+            isAnsweringScene = false
 
-                guard activeSearchTarget == target, !isListening else { return }
-                if let zr = zoomedRes, zr.found, zr.normalizedRect != nil {
-                    res = zr
-                    break
-                }
+            guard activeSearchTarget == target, !isListening else { return }
+            if let zr = zoomedRes, zr.found, zr.normalizedRect != nil {
+                res = zr
             }
         }
 
@@ -1078,19 +1119,21 @@ final class BlindRadarViewModel: ObservableObject {
             return
         }
 
-        // 如果候选框的 3D 位置刚好落在本次寻物已经被特写排除的误报黑名单（0.65m 内），直接跳过，绝不原地死循环！
+        // Phase 0 (P0.4): 优先用真实底边地面射线（地面物体 > 2.8m 或缺 LiDAR）+ 前景 LiDAR 算出候选 3D 坐标
+        let isFloorTarget = GeometricPriorGate.isFloorCategory(target)
         let candVisionBox = CGRect(
             x: normRect.minX,
             y: 1.0 - normRect.maxY,
             width: normRect.width,
             height: normRect.height
         )
-        let candDist = ARCameraEngine.sampleDistanceMeters(
+        let candExact = cameraEngine.exactObjectWorldPosition(
             for: candVisionBox,
-            in: packet.depthMap,
-            confidenceMap: packet.confidenceMap
-        ) ?? fallbackZoneDistance(for: normRect.midX)
-        let candWorldPos = candDist.flatMap {
+            packet: packet,
+            isFloorTarget: isFloorTarget
+        )
+        let candDist = candExact?.depth ?? fallbackZoneDistance(for: normRect.midX)
+        let candWorldPos = candExact?.worldPos ?? candDist.flatMap {
             ARCameraEngine.worldPosition(for: candVisionBox, distance: $0, packet: packet)
         }
         if lockedVisualTarget == nil,
@@ -1100,11 +1143,49 @@ final class BlindRadarViewModel: ObservableObject {
             return
         }
 
-        // 首次锁定（或未锁定时）：
-        // 【高速导航纠偏直通通道】：如果 320px 低分扫到的目标 3D 坐标与【高清建图已入库的已知 3D 锚点】吻合（间距 <= 0.90m），
-        // 跳过 0.45 秒停顿与二次特写验真，直接 ~0.35s 零停顿秒锁并快速纠正位置偏差！
-        // 只有从未建图过的全新陌生候选，才执行“停稳 0.45s + 无诱导特写验真”防误报。
         let portraitSize = CGSize(width: packet.imageResolution.height, height: packet.imageResolution.width)
+
+        // Phase 0 (P0.5): 0.01ms 几何先验硬闸门（真实物理宽高 + ARPlaneAnchor floorY 离地高度 + 墙面校验）！
+        // 在触发停顿与 VLM 特写验真之前，瞬间拦下“圆桌当鞋子”、“地上鞋盒当灯开关”、“纸箱当水杯”等违背物理常识的误判！
+        let nearWall = candWorldPos.flatMap { cameraEngine.isNearVerticalWall($0) }
+        let geomVerdict = GeometricPriorGate.evaluate(
+            target: target,
+            visionBox: candVisionBox,
+            depthMeters: candDist,
+            worldPos: candWorldPos,
+            packet: packet,
+            isNearWall: nearWall
+        )
+        if case .reject(let reason) = geomVerdict {
+            if let cPos = candWorldPos {
+                rejectedWorldPositionsForCurrentSearch.append(cPos)
+            }
+            let rejImg = ScanDebugLogger.shared.saveAnnotatedSnapshot(
+                pixelBuffer: packet.pixelBuffer,
+                boxes: [.init(normalizedRect: normRect, label: "几何拒判:\(reason)", accepted: false)],
+                tag: "geom_reject"
+            )
+            ScanDebugLogger.shared.logEvent(type: "geom_gate_rejected", details: [
+                "target": target,
+                "reason": reason,
+                "distM": candDist.map { Double($0) } ?? -1,
+                "floorY": packet.floorY.map { Double($0) } ?? -999,
+                "imageFile": rejImg
+            ])
+            rejectedVisualCandidate = RejectedVisualCandidate(
+                normalizedRect: normRect,
+                reason: "几何排除：\(reason)",
+                portraitImageSize: portraitSize
+            )
+            lastSearchMissRemindTime = Date()
+            assistantMessage = "📐 几何先验秒拒误报（\(reason)），请继续慢转寻找「\(target)」..."
+            return
+        }
+
+        // 首次锁定（或未锁定时）：
+        // - 若命中已知 3D 锚点（<= 0.90m）：直通秒锁纠偏；
+        // - 若几何先验 .highConfidencePass（物理尺寸与真实离地高度双双高度吻合）：跳过 0.45s 停顿，直接 ~0.35s 极速 320px 无诱导核对；
+        // - 若几何先验 .pass：轻停 0.22s 稳镜 + 320px 无诱导核对！
         var verifiedLabel = res.label
         var verifyPacket = packet
         let isKnownMappedMatch: Bool = {
@@ -1120,20 +1201,19 @@ final class BlindRadarViewModel: ObservableObject {
         }()
 
         if lockedVisualTarget == nil && !isKnownMappedMatch {
-            assistantMessage = "⏸ 疑似发现「\(target)」，请稳住手机正在高清核对..."
-            radarEngine.playSwitchCue()
-            speechEngine.speak("疑似发现，请稳住手机。", interrupt: true)
-
-            // 给用户 0.45 秒稳住镜头，然后抓一张更清晰不糊的最新原图帧做特写核对！
-            try? await Task.sleep(nanoseconds: 450_000_000)
-            guard activeSearchTarget == target, !isListening else { return }
-            // 只有在镜头几乎没动（转角 <= 2.5°）时才换用稳住后的 sharper 帧，否则坚持用与 normRect 严丝合缝的原始 packet，
-            // 彻底杜绝 0.45 秒手抖导致特写框错位裁剪到桌腿或后墙！
-            if let sharper = latestPacket {
-                let f1 = Self.forwardVector(from: packet.cameraTransform)
-                let f2 = Self.forwardVector(from: sharper.cameraTransform)
-                if Self.angleDegrees(between: f1, and: f2) <= 2.5 {
-                    verifyPacket = sharper
+            if case .highConfidencePass(let geomSummary) = geomVerdict {
+                assistantMessage = "⚡ 几何吻合(\(geomSummary))，正在极速核对「\(target)」..."
+            } else {
+                assistantMessage = "⏸ 疑似发现「\(target)」，正在快速核对..."
+                radarEngine.playSwitchCue()
+                try? await Task.sleep(nanoseconds: 220_000_000)
+                guard activeSearchTarget == target, !isListening else { return }
+                if let sharper = latestPacket {
+                    let f1 = Self.forwardVector(from: packet.cameraTransform)
+                    let f2 = Self.forwardVector(from: sharper.cameraTransform)
+                    if Self.angleDegrees(between: f1, and: f2) <= 2.5 {
+                        verifyPacket = sharper
+                    }
                 }
             }
 
@@ -1237,14 +1317,18 @@ final class BlindRadarViewModel: ObservableObject {
 
         rejectedVisualCandidate = nil
 
-        // 精准命中！严格使用【检测到 normRect 的那一帧 packet】做框内前景 LiDAR + ARSession.raycast 物理表面求交！
+        // 精准命中！严格使用【检测到 normRect 的那一帧 packet】做框内前景 LiDAR + 真实底边地面射线求交！
         let visionBox = CGRect(
             x: normRect.minX,
             y: 1.0 - normRect.maxY,
             width: normRect.width,
             height: normRect.height
         )
-        let exactHit = cameraEngine.exactObjectWorldPosition(for: visionBox, packet: packet)
+        let exactHit = cameraEngine.exactObjectWorldPosition(
+            for: visionBox,
+            packet: packet,
+            isFloorTarget: isFloorTarget
+        )
         let exactBoxDist = exactHit?.depth
         let displayDist = exactBoxDist ?? fallbackZoneDistance(for: normRect.midX)
 
@@ -1836,12 +1920,29 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }
 
+        datasetRecorder.onFrameCountChanged = { [weak self] count in
+            self?.recordedDatasetFrames = count
+            if self?.datasetRecorder.isRecording == false {
+                self?.isRecordingDataset = false
+            }
+        }
+
         cameraEngine.onFrame = { [weak self] packet in
             guard let self = self else { return }
-            self.latestPacket = packet
-            self.updateAngularVelocity(from: packet)
-            self.runFastVisionTrackingIfLocked(packet: packet)
-            self.runSafetyAndCoachChecksIfNeeded(packet: packet)
+            // Phase 0 (P0.8 + F10): 原始数据采集直接在 ARKit 后台队列跑，绝不阻塞主线程！
+            self.datasetRecorder.recordFrameIfNeeded(packet: packet)
+
+            // 合并派发至主线程：主线程忙时自动丢弃中间冗余帧，杜绝 ARFrame 缓冲池耗尽卡死！
+            guard self.frameDispatchGate.tryAcquire() else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.frameDispatchGate.release()
+                self.latestPacket = packet
+                self.detectedFloorY = packet.floorY
+                self.updateAngularVelocity(from: packet)
+                self.runFastVisionTrackingIfLocked(packet: packet)
+                self.runSafetyAndCoachChecksIfNeeded(packet: packet)
+            }
         }
     }
 
@@ -2061,6 +2162,11 @@ final class BlindRadarViewModel: ObservableObject {
         switch intent {
         case .stopAll:
             stopAll()
+
+        case .clarifySearchTarget:
+            let msg = "你想找什么物品？比如鞋子、水杯、灯开关、插座或垃圾桶。"
+            assistantMessage = "❓ \(msg)"
+            speechEngine.speak(msg, interrupt: true)
 
         case .startSceneMapping:
             if !isSceneMappingEnabled {

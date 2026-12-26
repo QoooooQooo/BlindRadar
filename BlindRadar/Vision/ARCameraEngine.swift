@@ -46,6 +46,15 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
     private(set) var lastWorldMappingStatus: ARFrame.WorldMappingStatus = .notAvailable
     private(set) var lastTrackingState: ARCamera.TrackingState = .notAvailable
 
+    /// Phase 0 (F10): ARSession 回调移出主线程，避免 60FPS 深度/亮度采样挤占 SwiftUI 与 TTS 主线程
+    private let arDelegateQueue = DispatchQueue(label: "com.jack.blindradar.arkit", qos: .userInteractive)
+
+    /// Phase 0 (P0.3): 线程安全追踪 ARKit 真实地面高度 (floorY) 与竖直墙面平面（供几何先验与地面射线求交使用）
+    private let planeLock = NSLock()
+    private var floorPlanes: [UUID: (y: Float, area: Float)] = [:]
+    private var horizontalPlanes: [UUID: (y: Float, area: Float)] = [:]
+    private var verticalPlanes: [UUID: (center: SIMD3<Float>, normal: SIMD3<Float>, extent: SIMD2<Float>)] = [:]
+
     private static var savedWorldMapURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dir = docs.appendingPathComponent("SavedRooms", isDirectory: true)
@@ -59,6 +68,7 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
 
     override init() {
         super.init()
+        session.delegateQueue = arDelegateQueue
         session.delegate = self
         isLiDARSupported = ARWorldTrackingConfiguration.supportsFrameSemantics(.smoothedSceneDepth)
             || ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth)
@@ -87,6 +97,12 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
     }
 
     private func runSession(useSavedWorldMap: Bool) {
+        planeLock.lock()
+        floorPlanes.removeAll()
+        horizontalPlanes.removeAll()
+        verticalPlanes.removeAll()
+        planeLock.unlock()
+
         let config = buildConfiguration(useSavedWorldMap: useSavedWorldMap)
         session.run(config, options: [.resetTracking, .removeExistingAnchors])
         isRunning = true
@@ -389,21 +405,57 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
         )
     }
 
-    /// 【物理物品精确 3D 坐标求交】：优先取检测框核心区高置信度前景 LiDAR 深度精确反投影，
-    /// 若物体太薄/表面反光深度缺失，则自动用 ARSession.raycast 在检测框中心对真实平面求交！
+    /// 【物理物品精确 3D 坐标求交（Phase 0 P0.4 升级）】：
+    /// 1. 地面类物体（鞋子/拖鞋/体重秤/垃圾桶/大桶水）：LiDAR 缺失或 > 2.8m 时优先使用【检测框底边中点 + ARPlaneAnchor 真实 floorY】地面射线求交，彻底突破 4.5m 精度退化；
+    /// 2. 近距（<= 2.8m）或非地面物体：优先用框内高置信度前景 LiDAR 深度反投影；
+    /// 3. 回退：仅当实时帧时间差 < 80ms 时尝试 ARSession.raycast，避免转身异步错帧飘移。
     func exactObjectWorldPosition(
         for visionBox: CGRect,
-        packet: CameraFramePacket
+        packet: CameraFramePacket,
+        isFloorTarget: Bool = false
     ) -> (worldPos: SIMD3<Float>, depth: Float)? {
-        if let realDist = Self.sampleDistanceMeters(
+        let lidarDist = Self.sampleDistanceMeters(
             for: visionBox,
             in: packet.depthMap,
             confidenceMap: packet.confidenceMap
-        ), let wp = Self.worldPosition(for: visionBox, distance: realDist, packet: packet) {
+        )
+
+        if isFloorTarget {
+            // 近处（<= 2.8m）LiDAR 厘米级最准；远处（> 2.8m）或 LiDAR 缺失时，优先用真实 floorY 底边触地射线！
+            if let d = lidarDist, d <= 2.8,
+               let wp = Self.worldPosition(for: visionBox, distance: d, packet: packet) {
+                return (wp, d)
+            }
+            if let fy = packet.floorY,
+               let groundHit = Self.groundContactWorldPosition(
+                   for: visionBox,
+                   floorY: fy,
+                   cameraTransform: packet.cameraTransform,
+                   cameraIntrinsics: packet.cameraIntrinsics,
+                   imageResolution: packet.imageResolution
+               ) {
+                return (groundHit.worldPos, groundHit.distance)
+            }
+        }
+
+        if let realDist = lidarDist,
+           let wp = Self.worldPosition(for: visionBox, distance: realDist, packet: packet) {
             return (wp, realDist)
         }
-        // 回退：仅当 session.currentFrame 与检测帧 packet 时间差 < 80ms（镜头未转身！）时才用实时 raycast，
-        // 严禁在异步推理耗时 1~2 秒转身后再拿新朝向的 session.currentFrame 去打射线导致坐标全飘到新方向！
+
+        // 回退 1：若在画面下半部且已有真实 floorY，用底边触地射线求交
+        if (isFloorTarget || visionBox.minY < 0.42), let fy = packet.floorY,
+           let groundHit = Self.groundContactWorldPosition(
+               for: visionBox,
+               floorY: fy,
+               cameraTransform: packet.cameraTransform,
+               cameraIntrinsics: packet.cameraIntrinsics,
+               imageResolution: packet.imageResolution
+           ) {
+            return (groundHit.worldPos, groundHit.distance)
+        }
+
+        // 回退 2：仅当 session.currentFrame 与检测帧 packet 时间差 < 80ms（镜头未转身！）时才用实时 raycast
         let nx = visionBox.midX
         let ny = 1.0 - visionBox.midY
         if let frame = session.currentFrame, abs(frame.timestamp - packet.timestamp) < 0.08 {
@@ -420,7 +472,148 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
                 }
             }
         }
+
+        // 回退 3：地面目标尚未检出 floorY 时，仅用默认站姿地面高度兜底
+        if isFloorTarget {
+            let assumedFloorY = packet.cameraTransform.columns.3.y - 1.25
+            if let groundHit = Self.groundContactWorldPosition(
+                for: visionBox,
+                floorY: assumedFloorY,
+                cameraTransform: packet.cameraTransform,
+                cameraIntrinsics: packet.cameraIntrinsics,
+                imageResolution: packet.imageResolution
+            ) {
+                return (groundHit.worldPos, groundHit.distance)
+            }
+        }
         return nil
+    }
+
+    /// Phase 0 (P0.4): 用【检测框底边中点 (midX, minY)】与真实地面平面 y = floorY 求交，
+    /// 算出地面物体触地点的准确水平位置 (X, Z) 与深度，再按物体物理高度抬升至中心 Y，
+    /// 与 LiDAR 中心反投影坐标系完全统一（不会把锚点推到物体后方，也不会埋入地板下）！
+    static func groundContactWorldPosition(
+        for visionBox: CGRect,
+        floorY: Float,
+        cameraTransform: simd_float4x4,
+        cameraIntrinsics: simd_float3x3,
+        imageResolution: CGSize
+    ) -> (worldPos: SIMD3<Float>, distance: Float)? {
+        let fx = cameraIntrinsics.columns.0.x
+        let fy = cameraIntrinsics.columns.1.y
+        let cx = cameraIntrinsics.columns.2.x
+        let cy = cameraIntrinsics.columns.2.y
+        guard fx > 1, fy > 1, imageResolution.width > 1, imageResolution.height > 1 else { return nil }
+
+        // Vision 坐标系左下角原点 → 底边中点 = (visionBox.midX, visionBox.minY)
+        // 映射到原始横屏传感器 (u = 1 - y_vision, v = 1 - x_vision)
+        let u = Float(1.0 - max(0.0, min(1.0, visionBox.minY)))
+        let v = Float(1.0 - max(0.0, min(1.0, visionBox.midX)))
+        let px = u * Float(imageResolution.width)
+        let py = v * Float(imageResolution.height)
+
+        let rayLocal = simd_normalize(SIMD3<Float>(
+            (px - cx) / fx,
+            -(py - cy) / fy,
+            -1.0
+        ))
+        let rayWorld4 = cameraTransform * SIMD4<Float>(rayLocal.x, rayLocal.y, rayLocal.z, 0.0)
+        let rayWorld = simd_normalize(SIMD3<Float>(rayWorld4.x, rayWorld4.y, rayWorld4.z))
+        // 射线必须朝下射向地面，避免近水平射线吹出几十米无穷远
+        guard rayWorld.y < -0.05 else { return nil }
+
+        let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
+        let t = (floorY - camPos.y) / rayWorld.y
+        guard t.isFinite, t >= 0.35, t <= 7.5 else { return nil }
+
+        let contactPos = camPos + rayWorld * t
+        // 按物理高度把中心 Y 抬升至底面上方约 45% 处，既对齐真实物体中心，又让 GeometricPriorGate 离地计算精准为 0m！
+        let physH = Float(visionBox.height) * Float(imageResolution.width) * t / fx
+        let centerY = floorY + min(0.45, max(0.03, physH * 0.45))
+        let centerPos = SIMD3<Float>(contactPos.x, centerY, contactPos.z)
+        let dist = simd_distance(camPos, centerPos)
+        return (centerPos, dist)
+    }
+
+    // MARK: - Phase 0 (P0.3): ARPlaneAnchor 真实地面高度与竖直墙面查询
+
+    private func updateTrackedPlanes(_ anchors: [ARAnchor]) {
+        let planes = anchors.compactMap { $0 as? ARPlaneAnchor }
+        guard !planes.isEmpty else { return }
+
+        planeLock.lock()
+        for plane in planes {
+            let worldCenter4 = plane.transform * SIMD4<Float>(plane.center.x, plane.center.y, plane.center.z, 1.0)
+            let worldCenter = SIMD3<Float>(worldCenter4.x, worldCenter4.y, worldCenter4.z)
+            let extentW = plane.planeExtent.width
+            let extentH = plane.planeExtent.height
+            let area = extentW * extentH
+
+            if plane.alignment == .horizontal {
+                horizontalPlanes[plane.identifier] = (y: worldCenter.y, area: area)
+                if plane.classification == .floor {
+                    floorPlanes[plane.identifier] = (y: worldCenter.y, area: area)
+                } else {
+                    floorPlanes.removeValue(forKey: plane.identifier)
+                }
+                verticalPlanes.removeValue(forKey: plane.identifier)
+            } else if plane.alignment == .vertical {
+                let normal = simd_normalize(SIMD3<Float>(
+                    plane.transform.columns.1.x,
+                    plane.transform.columns.1.y,
+                    plane.transform.columns.1.z
+                ))
+                verticalPlanes[plane.identifier] = (
+                    center: worldCenter,
+                    normal: normal,
+                    extent: SIMD2<Float>(extentW, extentH)
+                )
+                horizontalPlanes.removeValue(forKey: plane.identifier)
+                floorPlanes.removeValue(forKey: plane.identifier)
+            }
+        }
+        planeLock.unlock()
+    }
+
+    /// 返回当前最可靠的真实地面高度 Y（世界坐标系米）：优先最大面积 .floor，其次相机下方最低水平面
+    func currentFloorY(cameraY: Float) -> Float? {
+        planeLock.lock()
+        defer { planeLock.unlock() }
+
+        let validFloors = floorPlanes.values.filter { $0.y < cameraY - 0.32 && $0.y > cameraY - 2.65 }
+        if let bestFloor = validFloors.max(by: { $0.area < $1.area }) {
+            return bestFloor.y
+        }
+
+        let lowHoriz = horizontalPlanes.values.filter { $0.y < cameraY - 0.55 && $0.y > cameraY - 2.65 && $0.area >= 0.25 }
+        if let lowest = lowHoriz.min(by: { $0.y < $1.y }) {
+            return lowest.y
+        }
+
+        return horizontalPlanes.values
+            .filter { $0.y < cameraY - 0.65 && $0.y > cameraY - 2.65 }
+            .min(by: { $0.y < $1.y })?.y
+    }
+
+    /// 检查给定 3D 世界坐标是否靠近已知 ARKit 竖直墙面（若尚未检出任何墙面则返回 nil）
+    func isNearVerticalWall(_ worldPos: SIMD3<Float>, maxDist: Float = 0.28) -> Bool? {
+        planeLock.lock()
+        let walls = Array(verticalPlanes.values)
+        planeLock.unlock()
+        guard !walls.isEmpty else { return nil }
+
+        for wall in walls {
+            let delta = worldPos - wall.center
+            let signedPlaneDist = simd_dot(delta, wall.normal)
+            if abs(signedPlaneDist) <= maxDist {
+                let inPlaneVec = delta - wall.normal * signedPlaneDist
+                let maxRadius = max(wall.extent.x, wall.extent.y) * 0.65 + 0.45
+                if simd_length(inPlaneVec) <= maxRadius {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     /// 采样左/中/右三区的主体表面深度（65% 分位数，专用于空间区域大锚点落位到真实墙面/大件家具，避免被眼前 0.7m 桌角拖近产生巨大视差变形！）
@@ -507,6 +700,26 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
 
     // MARK: - ARSessionDelegate
 
+    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        updateTrackedPlanes(anchors)
+    }
+
+    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        updateTrackedPlanes(anchors)
+    }
+
+    func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        let ids = anchors.compactMap { ($0 as? ARPlaneAnchor)?.identifier }
+        guard !ids.isEmpty else { return }
+        planeLock.lock()
+        for id in ids {
+            floorPlanes.removeValue(forKey: id)
+            horizontalPlanes.removeValue(forKey: id)
+            verticalPlanes.removeValue(forKey: id)
+        }
+        planeLock.unlock()
+    }
+
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         if frame.worldMappingStatus != lastWorldMappingStatus || frame.camera.trackingState != lastTrackingState {
             lastWorldMappingStatus = frame.worldMappingStatus
@@ -526,6 +739,7 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
 
         // 10 微秒级 Y 亮度平面采样（用于暗光自动开灯 + 手指遮挡镜头检测）
         let (meanLuma, variance) = Self.sampleLumaStats(from: frame.capturedImage)
+        let floorY = currentFloorY(cameraY: transform.columns.3.y)
 
         let packet = CameraFramePacket(
             pixelBuffer: frame.capturedImage,
@@ -537,7 +751,8 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
             imageResolution: frame.camera.imageResolution,
             pitchDegrees: pitchDeg,
             meanLuma: meanLuma,
-            lumaVariance: variance
+            lumaVariance: variance,
+            floorY: floorY
         )
         onFrame?(packet)
     }
@@ -947,12 +1162,14 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
         let cameraIntrinsics: simd_float3x3
         let imageResolution: CGSize
         let pitchDegrees: Float
+        let floorY: Float?
 
         init(packet: CameraFramePacket) {
             self.cameraTransform = packet.cameraTransform
             self.cameraIntrinsics = packet.cameraIntrinsics
             self.imageResolution = packet.imageResolution
             self.pitchDegrees = packet.pitchDegrees
+            self.floorY = packet.floorY
 
             if let dm = packet.depthMap {
                 CVPixelBufferLockBaseAddress(dm, .readOnly)
@@ -1053,9 +1270,10 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
             return nil
         }
 
-        /// 用冻结帧精确反投影物品 3D 坐标：
-        /// 1. 优先用框内实测前景 LiDAR 深度（0.2~4.7m，厘米级精度）；
-        /// 2. 若物体在 4.7~6.8m 远景地面（超出 LiDAR 量程，比如远处的鞋子/拖鞋），自动与真实地面平面求交，同样给出准确 3D 坐标！
+        /// 用冻结帧精确反投影物品 3D 坐标（Phase 0 P0.4 升级）：
+        /// 1. 地面物体在 LiDAR 缺失或 > 2.8m 时，优先使用【底边中点 + ARPlaneAnchor 真实 floorY】地面射线求交；
+        /// 2. 近处（<= 2.8m）或非地面物体用框内实测前景 LiDAR 深度（厘米级精度）；
+        /// 3. 尚未检出 floorY 时，才退回默认地面高度 camY - 1.25m 兜底。
         func exactWorldPosition(for visionBox: CGRect, allowFloorRayFallback: Bool = true) -> (worldPos: SIMD3<Float>, depth: Float, isEstimatedFar: Bool)? {
             let u = Float(1.0 - visionBox.midY)
             let v = Float(1.0 - visionBox.midX)
@@ -1067,31 +1285,38 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
             let cy = cameraIntrinsics.columns.2.y
             guard fx > 1, fy > 1 else { return nil }
 
-            let rayLocal = simd_normalize(SIMD3<Float>(
-                (px - cx) / fx,
-                -(py - cy) / fy,
-                -1.0
-            ))
+            let realZ = sampleDistanceMeters(for: visionBox)
 
-            if let realZ = sampleDistanceMeters(for: visionBox) {
-                let xCam = (px - cx) / fx * realZ
-                let yCam = -(py - cy) / fy * realZ
-                let world4 = cameraTransform * SIMD4<Float>(xCam, yCam, -realZ, 1.0)
-                return (SIMD3<Float>(world4.x, world4.y, world4.z), realZ, false)
+            if allowFloorRayFallback,
+               (realZ == nil || realZ! > 2.8),
+               let fyReal = floorY,
+               let groundHit = ARCameraEngine.groundContactWorldPosition(
+                   for: visionBox,
+                   floorY: fyReal,
+                   cameraTransform: cameraTransform,
+                   cameraIntrinsics: cameraIntrinsics,
+                   imageResolution: imageResolution
+               ) {
+                return (groundHit.worldPos, groundHit.distance, realZ == nil)
             }
 
-            // 超出 LiDAR 4.7m 量程的远景地面物体（如 5m 外鞋子）：沿相机射线与估算地面平面 (y = camY - 1.25m) 求交！
+            if let z = realZ {
+                let xCam = (px - cx) / fx * z
+                let yCam = -(py - cy) / fy * z
+                let world4 = cameraTransform * SIMD4<Float>(xCam, yCam, -z, 1.0)
+                return (SIMD3<Float>(world4.x, world4.y, world4.z), z, false)
+            }
+
             if allowFloorRayFallback {
-                let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
-                let rayWorld4 = cameraTransform * SIMD4<Float>(rayLocal.x, rayLocal.y, rayLocal.z, 0.0)
-                let rayWorld = simd_normalize(SIMD3<Float>(rayWorld4.x, rayWorld4.y, rayWorld4.z))
-                // 射线朝下（rayWorld.y < -0.08）时与地面求交
-                if rayWorld.y < -0.08 {
-                    let assumedFloorY = camPos.y - 1.25
-                    let t = (assumedFloorY - camPos.y) / rayWorld.y
-                    if t >= 1.2 && t <= 6.8 {
-                        return (camPos + rayWorld * t, t, true)
-                    }
+                let targetFloorY = floorY ?? (cameraTransform.columns.3.y - 1.25)
+                if let groundHit = ARCameraEngine.groundContactWorldPosition(
+                    for: visionBox,
+                    floorY: targetFloorY,
+                    cameraTransform: cameraTransform,
+                    cameraIntrinsics: cameraIntrinsics,
+                    imageResolution: imageResolution
+                ) {
+                    return (groundHit.worldPos, groundHit.distance, true)
                 }
             }
             return nil

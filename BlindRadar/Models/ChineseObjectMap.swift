@@ -88,6 +88,15 @@ enum ChineseObjectMap {
         return map
     }()
 
+    /// Phase 0 (P0.7)：先暂停手动全屋建图语音入口，保留底层代码备用
+    static let isManualMappingVoiceEnabled: Bool = false
+
+    /// 常见疑问词/泛指词黑名单：绝不把“找什么 / 找东西 / 找哪个”当成寻物目标！
+    private static let invalidVagueTargets: Set<String> = [
+        "什么", "啥", "东西", "哪个", "哪儿", "哪里", "谁", "怎么", "怎样", "什么东西",
+        "物体", "物品", "目标", "它", "这", "那", "这个", "那个", "一下", "一点", "地方"
+    ]
+
     /// 常见语音识别同音/近音错字强纠错表（覆盖易误识姓氏、平翘舌、前后鼻音）
     private static let targetHomophoneCorrections: [String: String] = [
         // 厨具餐具
@@ -314,25 +323,25 @@ enum ChineseObjectMap {
             return .stopAll
         }
 
-        // 1.4 清空并重新扫描整个空间（物品大面积移动/换房间）
-        let rescanTriggers = ["重新扫描", "重新建图", "重扫", "重置锚点", "清空锚点", "更新空间", "更新锚点"]
-        if rescanTriggers.contains(where: { text.contains($0) }) {
-            return .rescanSceneMapping
-        }
+        // 1.4 / 1.5 手动全屋建图入口在 Phase 0 暂停（代码保留不删，置 true 即可随时恢复）
+        if isManualMappingVoiceEnabled {
+            let rescanTriggers = ["重新扫描", "重新建图", "重扫", "重置锚点", "清空锚点", "更新空间", "更新锚点"]
+            if rescanTriggers.contains(where: { text.contains($0) }) {
+                return .rescanSceneMapping
+            }
 
-        // 1.45 保存当前空间地图与 3D 锚点
-        let saveMapTriggers = ["保存空间", "保存锚点", "保存地图", "保存房间", "持久化"]
-        if saveMapTriggers.contains(where: { text.contains($0) }) {
-            return .saveSpatialMap
-        }
+            let saveMapTriggers = ["保存空间", "保存锚点", "保存地图", "保存房间", "持久化"]
+            if saveMapTriggers.contains(where: { text.contains($0) }) {
+                return .saveSpatialMap
+            }
 
-        // 1.5 空间扫描与 3D 锚点建图指令（先扫房间绑定所有物品锚点！）
-        let mappingTriggers = [
-            "开始扫描", "扫描房间", "扫描场景", "扫描环境", "扫描一下", "全屋扫描",
-            "空间建图", "开始建图", "建立锚点", "绑定锚点", "扫描锚点", "记住房间", "记住这里", "扫一遍"
-        ]
-        if mappingTriggers.contains(where: { text.contains($0) }) {
-            return .startSceneMapping
+            let mappingTriggers = [
+                "开始扫描", "扫描房间", "扫描场景", "扫描环境", "扫描一下", "全屋扫描",
+                "空间建图", "开始建图", "建立锚点", "绑定锚点", "扫描锚点", "记住房间", "记住这里", "扫一遍"
+            ]
+            if mappingTriggers.contains(where: { text.contains($0) }) {
+                return .startSceneMapping
+            }
         }
 
         // 1.6 查询当前空间已绑定的 3D 锚点物品清单
@@ -378,9 +387,14 @@ enum ChineseObjectMap {
             return .readContent(subject: readSubject.isEmpty ? nil : readSubject)
         }
 
-        // 6. 固定指令：找XX（找杯子 / 找一下锅 / 房间里的垃圾桶在哪）
-        if let target = extractSearchTarget(from: trimmed) {
+        // 6. 固定指令：找XX（P0.1 闭集校验：命中居家标准词库才进入寻物；疑问词/未知词直接反问“你想找什么？”）
+        switch extractClosedSetSearchTarget(from: trimmed) {
+        case .matched(let target):
             return .findObject(targetName: target)
+        case .needsClarification:
+            return .clarifySearchTarget
+        case .notFindQuery:
+            break
         }
 
         // 7. 固定指令：看XX（看前面 / 看桌上 / 看这个是什么）或其他自由提问 → 单次大模型回答
@@ -418,11 +432,17 @@ enum ChineseObjectMap {
         return subject
     }
 
-    private static func extractSearchTarget(from raw: String) -> String? {
+    private enum ClosedSetSearchParse {
+        case notFindQuery
+        case needsClarification
+        case matched(String)
+    }
+
+    private static func extractClosedSetSearchTarget(from raw: String) -> ClosedSetSearchParse {
         let isFindQuery = raw.contains("找") || raw.contains("搜") || raw.contains("不见") || raw.contains("丢了")
             || (raw.contains("在哪") && !raw.contains("我在哪") && !raw.contains("这是哪"))
             || raw.contains("位置")
-        guard isFindQuery else { return nil }
+        guard isFindQuery else { return .notFindQuery }
 
         // 先清除所有口语语气词、犹豫词与空间定位废话（彻底杜绝“嗯灯的开关”、“纸纸巾”类脏词！）
         var cleaned = raw
@@ -440,27 +460,39 @@ enum ChineseObjectMap {
             cleaned = cleaned.replacingOccurrences(of: p, with: "")
         }
         cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return nil }
-
-        // 优先匹配标准居家高频物名（最长词优先）：
-        // 例如“找一下纸在哪儿纸巾”→ cleaned="纸纸巾" → 精准提取标准词“纸巾”！
-        // “嗯找灯的开关”→ cleaned="灯的开关" → 精准提取标准词“灯开关”！
-        if cleaned.contains("灯的开关") || cleaned.contains("开灯的开关") {
-            return "灯开关"
+        guard !cleaned.isEmpty, !invalidVagueTargets.contains(cleaned) else {
+            return .needsClarification
         }
+
+        // 1. 特例短语
+        if cleaned.contains("灯的开关") || cleaned.contains("开灯的开关") {
+            return .matched("灯开关")
+        }
+
+        // 2. 优先匹配标准居家高频物名（最长词优先）
         let sortedCanonical = canonicalHouseholdItems
             .filter { $0.count >= 2 }
             .sorted { $0.count > $1.count }
         for item in sortedCanonical {
             if cleaned.contains(item) {
-                return item
+                return .matched(item)
             }
         }
 
-        // 若包含叠字口误（如“纸纸巾”/“杯杯子”），压缩连续重复单字再纠偏
+        // 3. 压缩叠字口误并严格经由同音表/拼音白名单校验（P0.1 闭集：不在合法词库里的乱词一律拒绝并反问！）
         let deduped = collapseConsecutiveDuplicateChars(cleaned)
-        guard !deduped.isEmpty, deduped.count <= 10 else { return nil }
-        return normalizeTargetHomophone(deduped)
+        guard !deduped.isEmpty, deduped.count <= 10, !invalidVagueTargets.contains(deduped) else {
+            return .needsClarification
+        }
+        let normalized = normalizeTargetHomophone(deduped)
+        if canonicalItemSet.contains(normalized) {
+            return .matched(normalized)
+        }
+        // 单字合法词精确命中（如“锅/碗/鞋/秤”）
+        if canonicalItemSet.contains(deduped) {
+            return .matched(deduped)
+        }
+        return .needsClarification
     }
 
     private static func collapseConsecutiveDuplicateChars(_ s: String) -> String {
