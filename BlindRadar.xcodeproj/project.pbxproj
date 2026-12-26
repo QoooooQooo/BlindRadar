@@ -1,0 +1,411 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		1E897DDF3196A4DF8D7DCDE2 /* RadarGuidanceEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1199948438A13333366D472 /* RadarGuidanceEngine.swift */; };
+		3A695AA661FA39BD088CFF35 /* BlindRadarApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9ADA59D4E27E4F54A1E7E30F /* BlindRadarApp.swift */; };
+		4B6DA80DA7D7D0BE37C83906 /* ARCameraPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D38AF719603ADE644D48110 /* ARCameraPreviewView.swift */; };
+		530F99F0CE793038764AD520 /* BlindRadarViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0ADC5FC0DBB18FD325B5989 /* BlindRadarViewModel.swift */; };
+		5CB8246A839494A1BCA513FD /* TextOCREngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FF000D4EBE2EB59294F0E41 /* TextOCREngine.swift */; };
+		B2C3D4E5F60718293A4B5C6D /* SpatialMemoryBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */; };
+		702CB1433F11C7D84EAAD3B2 /* MLXFastVLMProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */; };
+		C3D4E5F60718293A4B5C6D7E /* SpatialRadarMinimapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C4B5A60718293A4B5C6D7F /* SpatialRadarMinimapView.swift */; };
+		A1B2C3D4E5F60718293A4B5C /* TargetLockOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E2D3C4B5A60718293A4B5D /* TargetLockOverlayView.swift */; };
+		75628E832B173A79A78C0748 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41D103445FE21E8FBB0D7ACE /* ContentView.swift */; };
+		758B9C99E31EC425ED9353F6 /* VolumeButtonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 425C04D5CDA39BDBDF396D3E /* VolumeButtonController.swift */; };
+		899BDCA5DD5133D66F0B5648 /* SpeechFeedbackEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BE273343C14685979B585E4 /* SpeechFeedbackEngine.swift */; };
+		8C6175E7D4401E660D1F31DF /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E9A1EFDECF13DB0678CCC4DC /* Assets.xcassets */; };
+		8E6A4633CFCC60C10F2E8354 /* DetectedItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85A6D51F79DB3A241DBEE71C /* DetectedItem.swift */; };
+		A01903D0070ABEDF925F040D /* ARCameraEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62875CBCC0AAF2B0D4CB5860 /* ARCameraEngine.swift */; };
+		A609F2B350DA9EE7ABB23AFA /* SceneQAProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44C2858AD6FD5D63591A99F9 /* SceneQAProvider.swift */; };
+		AB9C8B97F514BAA64D1780B4 /* ChineseObjectMap.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BB2805671745ED218C4CC31 /* ChineseObjectMap.swift */; };
+		ABC989003F3D42621BA5BE6D /* ModelManagerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C7C1B433B514F4C862F9DFC /* ModelManagerSheet.swift */; };
+		B96E4B189371C171E4D4ABDB /* MLXLMCommon in Frameworks */ = {isa = PBXBuildFile; productRef = 583ACF9E1F174A2639AB252C /* MLXLMCommon */; };
+		BCE229F55EDC463C91D3408F /* FrameSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 53D4153FA756A4845336D0F8 /* FrameSource.swift */; };
+		EAD06F648E075818335B3DB0 /* CloudVLMProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E19C52E8C473A988236F285 /* CloudVLMProvider.swift */; };
+		ED63720BE6EFC9496C077CCB /* VoiceCommandEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 22A314CB661763DEBB9A24B7 /* VoiceCommandEngine.swift */; };
+		FE85FA52909AFB67BDD6F893 /* MLXVLM in Frameworks */ = {isa = PBXBuildFile; productRef = F5DA05C9978B827C6E082348 /* MLXVLM */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		22A314CB661763DEBB9A24B7 /* VoiceCommandEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceCommandEngine.swift; sourceTree = "<group>"; };
+		3BE273343C14685979B585E4 /* SpeechFeedbackEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeechFeedbackEngine.swift; sourceTree = "<group>"; };
+		3DD935F49E6D541FE296DC86 /* BlindRadar.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = BlindRadar.entitlements; sourceTree = "<group>"; };
+		D3C4B5A60718293A4B5C6D7F /* SpatialRadarMinimapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialRadarMinimapView.swift; sourceTree = "<group>"; };
+		F1E2D3C4B5A60718293A4B5D /* TargetLockOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TargetLockOverlayView.swift; sourceTree = "<group>"; };
+		41D103445FE21E8FBB0D7ACE /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		425C04D5CDA39BDBDF396D3E /* VolumeButtonController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeButtonController.swift; sourceTree = "<group>"; };
+		44C2858AD6FD5D63591A99F9 /* SceneQAProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneQAProvider.swift; sourceTree = "<group>"; };
+		53D4153FA756A4845336D0F8 /* FrameSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameSource.swift; sourceTree = "<group>"; };
+		62875CBCC0AAF2B0D4CB5860 /* ARCameraEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARCameraEngine.swift; sourceTree = "<group>"; };
+		6BB2805671745ED218C4CC31 /* ChineseObjectMap.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChineseObjectMap.swift; sourceTree = "<group>"; };
+		7FF000D4EBE2EB59294F0E41 /* TextOCREngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextOCREngine.swift; sourceTree = "<group>"; };
+		85A6D51F79DB3A241DBEE71C /* DetectedItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetectedItem.swift; sourceTree = "<group>"; };
+		E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialMemoryBuffer.swift; sourceTree = "<group>"; };
+		88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXFastVLMProvider.swift; sourceTree = "<group>"; };
+		8E19C52E8C473A988236F285 /* CloudVLMProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudVLMProvider.swift; sourceTree = "<group>"; };
+		90D2D27D66EC54ED15CE1311 /* BlindRadar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BlindRadar.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		9ADA59D4E27E4F54A1E7E30F /* BlindRadarApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlindRadarApp.swift; sourceTree = "<group>"; };
+		9C7C1B433B514F4C862F9DFC /* ModelManagerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelManagerSheet.swift; sourceTree = "<group>"; };
+		9D38AF719603ADE644D48110 /* ARCameraPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARCameraPreviewView.swift; sourceTree = "<group>"; };
+		CBC1A6187DDFEBB71FC440A0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		E1199948438A13333366D472 /* RadarGuidanceEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RadarGuidanceEngine.swift; sourceTree = "<group>"; };
+		E9A1EFDECF13DB0678CCC4DC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		F0ADC5FC0DBB18FD325B5989 /* BlindRadarViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlindRadarViewModel.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		29B2D46AA747A59804D46E1F /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				FE85FA52909AFB67BDD6F893 /* MLXVLM in Frameworks */,
+				B96E4B189371C171E4D4ABDB /* MLXLMCommon in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		095FEE2E633C50D24407F2D6 /* BlindRadar */ = {
+			isa = PBXGroup;
+			children = (
+				9ADA59D4E27E4F54A1E7E30F /* BlindRadarApp.swift */,
+				CBC1A6187DDFEBB71FC440A0 /* Info.plist */,
+				3DD935F49E6D541FE296DC86 /* BlindRadar.entitlements */,
+				E9A1EFDECF13DB0678CCC4DC /* Assets.xcassets */,
+				9CF43B31E8845D861542A38E /* Models */,
+				C6CE8FB81A6D8EA95BC2E667 /* Vision */,
+				D48E7BF18AD9F1EFB24A2EDC /* Intelligence */,
+				AD70DE73CF4DAFD344A1AA7C /* Audio */,
+				420CEB417186B52ECF642348 /* ViewModels */,
+				C454586A1F4E28C340BDC1AD /* Views */,
+			);
+			path = BlindRadar;
+			sourceTree = "<group>";
+		};
+		420CEB417186B52ECF642348 /* ViewModels */ = {
+			isa = PBXGroup;
+			children = (
+				F0ADC5FC0DBB18FD325B5989 /* BlindRadarViewModel.swift */,
+			);
+			path = ViewModels;
+			sourceTree = "<group>";
+		};
+		5928955287B8089ED2177128 = {
+			isa = PBXGroup;
+			children = (
+				095FEE2E633C50D24407F2D6 /* BlindRadar */,
+				BF7A2D27A78D590BDEF15AF2 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		9CF43B31E8845D861542A38E /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				85A6D51F79DB3A241DBEE71C /* DetectedItem.swift */,
+				6BB2805671745ED218C4CC31 /* ChineseObjectMap.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		AD70DE73CF4DAFD344A1AA7C /* Audio */ = {
+			isa = PBXGroup;
+			children = (
+				3BE273343C14685979B585E4 /* SpeechFeedbackEngine.swift */,
+				22A314CB661763DEBB9A24B7 /* VoiceCommandEngine.swift */,
+				E1199948438A13333366D472 /* RadarGuidanceEngine.swift */,
+				425C04D5CDA39BDBDF396D3E /* VolumeButtonController.swift */,
+			);
+			path = Audio;
+			sourceTree = "<group>";
+		};
+		BF7A2D27A78D590BDEF15AF2 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				90D2D27D66EC54ED15CE1311 /* BlindRadar.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		C454586A1F4E28C340BDC1AD /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				9D38AF719603ADE644D48110 /* ARCameraPreviewView.swift */,
+				9C7C1B433B514F4C862F9DFC /* ModelManagerSheet.swift */,
+				D3C4B5A60718293A4B5C6D7F /* SpatialRadarMinimapView.swift */,
+				F1E2D3C4B5A60718293A4B5D /* TargetLockOverlayView.swift */,
+				41D103445FE21E8FBB0D7ACE /* ContentView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		C6CE8FB81A6D8EA95BC2E667 /* Vision */ = {
+			isa = PBXGroup;
+			children = (
+				53D4153FA756A4845336D0F8 /* FrameSource.swift */,
+				62875CBCC0AAF2B0D4CB5860 /* ARCameraEngine.swift */,
+				7FF000D4EBE2EB59294F0E41 /* TextOCREngine.swift */,
+			);
+			path = Vision;
+			sourceTree = "<group>";
+		};
+		D48E7BF18AD9F1EFB24A2EDC /* Intelligence */ = {
+			isa = PBXGroup;
+			children = (
+				44C2858AD6FD5D63591A99F9 /* SceneQAProvider.swift */,
+				E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */,
+				88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */,
+				8E19C52E8C473A988236F285 /* CloudVLMProvider.swift */,
+			);
+			path = Intelligence;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		23507AD49763131D9A365F8A /* BlindRadar */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F707ED8CFBC457F7F618ECA6 /* Build configuration list for PBXNativeTarget "BlindRadar" */;
+			buildPhases = (
+				E7209FB05162B7572F88D05E /* Sources */,
+				29B2D46AA747A59804D46E1F /* Frameworks */,
+				66F8606E9F0A136E2228EBCB /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = BlindRadar;
+			packageProductDependencies = (
+				F5DA05C9978B827C6E082348 /* MLXVLM */,
+				583ACF9E1F174A2639AB252C /* MLXLMCommon */,
+			);
+			productName = BlindRadar;
+			productReference = 90D2D27D66EC54ED15CE1311 /* BlindRadar.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		46F86FAA6BBF9AC94A7E4595 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					23507AD49763131D9A365F8A = {
+						CreatedOnToolsVersion = 16.0;
+					};
+				};
+			};
+			buildConfigurationList = CB7CBE0C3B42E7D081FECC31 /* Build configuration list for PBXProject "BlindRadar" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				zh_CN,
+				en,
+				Base,
+			);
+			mainGroup = 5928955287B8089ED2177128;
+			packageReferences = (
+				7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */,
+			);
+			productRefGroup = BF7A2D27A78D590BDEF15AF2 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				23507AD49763131D9A365F8A /* BlindRadar */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		66F8606E9F0A136E2228EBCB /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8C6175E7D4401E660D1F31DF /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		E7209FB05162B7572F88D05E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3A695AA661FA39BD088CFF35 /* BlindRadarApp.swift in Sources */,
+				8E6A4633CFCC60C10F2E8354 /* DetectedItem.swift in Sources */,
+				AB9C8B97F514BAA64D1780B4 /* ChineseObjectMap.swift in Sources */,
+				BCE229F55EDC463C91D3408F /* FrameSource.swift in Sources */,
+				A01903D0070ABEDF925F040D /* ARCameraEngine.swift in Sources */,
+				5CB8246A839494A1BCA513FD /* TextOCREngine.swift in Sources */,
+				A609F2B350DA9EE7ABB23AFA /* SceneQAProvider.swift in Sources */,
+				B2C3D4E5F60718293A4B5C6D /* SpatialMemoryBuffer.swift in Sources */,
+				702CB1433F11C7D84EAAD3B2 /* MLXFastVLMProvider.swift in Sources */,
+				EAD06F648E075818335B3DB0 /* CloudVLMProvider.swift in Sources */,
+				899BDCA5DD5133D66F0B5648 /* SpeechFeedbackEngine.swift in Sources */,
+				ED63720BE6EFC9496C077CCB /* VoiceCommandEngine.swift in Sources */,
+				1E897DDF3196A4DF8D7DCDE2 /* RadarGuidanceEngine.swift in Sources */,
+				758B9C99E31EC425ED9353F6 /* VolumeButtonController.swift in Sources */,
+				530F99F0CE793038764AD520 /* BlindRadarViewModel.swift in Sources */,
+				4B6DA80DA7D7D0BE37C83906 /* ARCameraPreviewView.swift in Sources */,
+				ABC989003F3D42621BA5BE6D /* ModelManagerSheet.swift in Sources */,
+				C3D4E5F60718293A4B5C6D7E /* SpatialRadarMinimapView.swift in Sources */,
+				A1B2C3D4E5F60718293A4B5C /* TargetLockOverlayView.swift in Sources */,
+				75628E832B173A79A78C0748 /* ContentView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		17234DA728CB8FFFA593E13A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				COREML_CODEGEN_LANGUAGE = None;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				INFOPLIST_FILE = BlindRadar/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.6.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.jack.blindradar88;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		339F2120A275E8028CC42767 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				COREML_CODEGEN_LANGUAGE = None;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				INFOPLIST_FILE = BlindRadar/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.6.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.jack.blindradar88;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = minimal;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		7BF40F069D95C38DE60AA602 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		EC86DC4F4B4C60C3EC031655 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CB7CBE0C3B42E7D081FECC31 /* Build configuration list for PBXProject "BlindRadar" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EC86DC4F4B4C60C3EC031655 /* Debug */,
+				7BF40F069D95C38DE60AA602 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		F707ED8CFBC457F7F618ECA6 /* Build configuration list for PBXNativeTarget "BlindRadar" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				339F2120A275E8028CC42767 /* Debug */,
+				17234DA728CB8FFFA593E13A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/ml-explore/mlx-swift-lm";
+			requirement = {
+				kind = exactVersion;
+				version = 2.31.3;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		583ACF9E1F174A2639AB252C /* MLXLMCommon */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			productName = MLXLMCommon;
+		};
+		F5DA05C9978B827C6E082348 /* MLXVLM */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			productName = MLXVLM;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 46F86FAA6BBF9AC94A7E4595 /* Project object */;
+}

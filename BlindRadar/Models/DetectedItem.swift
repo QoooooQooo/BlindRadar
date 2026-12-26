@@ -1,0 +1,134 @@
+import Foundation
+import CoreGraphics
+
+/// 本地视觉大模型选项（全部通过 Apple MLX 在 iPhone 17 Pro 离线运行）
+enum SceneQAModelKind: String, CaseIterable, Identifiable {
+    case mlxQwen3VL2B = "mlx-community/Qwen3-VL-2B-Instruct-4bit"
+    case mlxQwen35_08B = "mlx-community/Qwen3.5-0.8B-4bit"
+    case mlxFastVLM05B = "mlx-community/FastVLM-0.5B-bf16"
+    case mlxQwen25VL3B = "mlx-community/Qwen2.5-VL-3B-Instruct-4bit"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .mlxQwen35_08B: return "Qwen3.5·0.8B"
+        case .mlxQwen3VL2B: return "Qwen3-VL·2B"
+        case .mlxFastVLM05B: return "FastVLM·0.5B"
+        case .mlxQwen25VL3B: return "Qwen2.5·3B"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .mlxQwen35_08B: return "Qwen3.5-0.8B 极速快筛眼 (4-bit)"
+        case .mlxQwen3VL2B: return "Qwen3-VL-2B 材质精判眼 (4-bit)"
+        case .mlxFastVLM05B: return "Apple FastVLM-0.5B（极速首字）"
+        case .mlxQwen25VL3B: return "Qwen2.5-VL-3B 中文强版 (4-bit)"
+        }
+    }
+
+    var sizeHint: String {
+        switch self {
+        case .mlxQwen35_08B: return "约 620 MB · L1 极速快筛，快 2~3 倍、最省内存"
+        case .mlxQwen3VL2B: return "约 1.7 GB · L2 精判材质/插口/细节"
+        case .mlxFastVLM05B: return "约 1.1 GB · 苹果自研极速视觉编码器"
+        case .mlxQwen25VL3B: return "约 2.9 GB · 3B 深度理解"
+        }
+    }
+
+    /// mlx-swift-lm 2.31.3 中使用 Qwen3VLProcessor 的模型均需补做 sRGB Gamma 校正
+    var needsQwen3SRGBWorkaround: Bool {
+        self == .mlxQwen3VL2B || self == .mlxQwen35_08B
+    }
+}
+
+/// VLM 下载/加载状态
+enum VLMDownloadState: Equatable {
+    case sdkNotInstalled
+    case notDownloaded
+    case cachedOnDisk(sizeMB: Int)
+    case downloading(progress: Double, detail: String)
+    case loadingIntoMemory
+    case ready
+    case failed(String)
+
+    var isDownloading: Bool {
+        if case .downloading = self { return true }
+        if case .loadingIntoMemory = self { return true }
+        return false
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .sdkNotInstalled: return "缺少 MLX 包"
+        case .notDownloaded: return "未下载"
+        case .cachedOnDisk(let mb): return "已缓存 \(mb)MB"
+        case .downloading(let p, _): return "下载中 \(Int(p * 100))%"
+        case .loadingIntoMemory: return "加载中..."
+        case .ready: return "已就绪"
+        case .failed: return "下载失败"
+        }
+    }
+}
+
+/// 视觉大模型图像输入分辨率档次（速度 vs 材质/插口细节清晰度）
+enum ScanTier: String, CaseIterable, Identifiable {
+    case fast = "fast"
+    case balanced = "balanced"
+    case fine = "fine"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .fast: return "🚀 极速 320px"
+        case .balanced: return "⚖️ 均衡 480px"
+        case .fine: return "🔬 高清 768px"
+        }
+    }
+
+    var imageLongSide: CGFloat {
+        switch self {
+        case .fast: return 320
+        case .balanced: return 480
+        case .fine: return 768
+        }
+    }
+
+    var voiceDescription: String {
+        switch self {
+        case .fast: return "已切到极速档，320像素扫视最快。"
+        case .balanced: return "已切到均衡档，480像素兼顾速度与细节。"
+        case .fine: return "已切到高清档，768像素看清地面体重秤、插口与小字。"
+        }
+    }
+}
+
+/// 用户的固定语音系统指令分类
+enum VoiceIntent: Equatable {
+    /// 【最高优先级】停 / 停止 / 取消 / 找到了 / 闭嘴
+    case stopAll
+    /// 空间建图：连续场景扫描 + 批量把画面中所有物品绑定到 ARKit 3D 锚点
+    case startSceneMapping
+    /// 清空旧空间并重新扫描建图（当房间物品大面积变动时）
+    case rescanSceneMapping
+    /// 手动持久化保存当前房间的 ARWorldMap + 3D 物品锚点图谱
+    case saveSpatialMap
+    /// 播报已绑定的 3D 空间锚点物品清单（如“空间里有什么”、“扫描了什么”）
+    case listSpatialCatalog
+    /// 找XX：优先查已绑定的 3D 锚点直导，未命中则实时视觉寻物 + 避障
+    case findObject(targetName: String)
+    /// 查最近 10 分钟时空记忆（如“刚才有没有看到剪刀”、“两分钟内有没有水杯”）
+    case recallMemory(targetName: String)
+    /// 读XX：离线原图高清 OCR + 大模型整理
+    case readContent(subject: String?)
+    /// 看XX：单次视觉大模型精准识图（只报一次，不废话重复）
+    case lookAt(question: String)
+    /// 环境变化播报开关
+    case startLiveNarration
+    /// 开灯 / 关灯
+    case setTorch(enabled: Bool)
+    /// 切换视觉清晰度档次（极速 / 均衡 / 高清）
+    case setScanTier(ScanTier)
+}
