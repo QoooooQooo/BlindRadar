@@ -23,7 +23,7 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var activeDownloadingVLM: SceneQAModelKind? = nil
     @Published var isDualCascadeActive: Bool = false
     @Published var scanTier: ScanTier = .fine
-    @Published var searchResPreset: SearchResolutionPreset = .native1500Band
+    @Published var searchResPreset: SearchResolutionPreset = .full1500
     @Published var lastInferenceMs: Int = 0
     @Published var rollingFPS: Double = 0
     @Published var lastInputDimsText: String = ""
@@ -933,7 +933,6 @@ final class BlindRadarViewModel: ObservableObject {
 
         let isNavDriftCorrectionMode = (lockedVisualTarget != nil) || (guidedAnchorObject != nil)
         let availMB = mlxQA.availableMemoryMB
-        let isFloorTargetEarly = GeometricPriorGate.isFloorCategory(target)
         var projectedROI: CGRect? = nil
         var dynamicSide: CGFloat = 320
 
@@ -946,42 +945,15 @@ final class BlindRadarViewModel: ObservableObject {
         }
 
         if isTurbo08 {
-            // 【Qwen3.5-0.8B 1500px 原生像素密度极速找物通道】：
-            // - 1500裁带：保持 100% 1500px 原生密度，物理裁掉上方死区（地板物裁掉上36%天花板，墙/桌物裁掉上14%+下20%），
-            //   将视觉 Token 从 1196 压至 ~754，ViT 注意力计算量直砍 61%！
-            // - 1500全图：832×1472 全画面无裁切原寸压测！
-            // - 768极速：448×768 2+ FPS 高速基准！
-            if let locked = lockedVisualTarget {
-                let spanW = max(0.42, min(0.68, locked.normalizedRect.width * 2.8))
-                let spanH = max(0.42, min(0.68, locked.normalizedRect.height * 2.8))
-                projectedROI = clampedROI(centerX: locked.normalizedRect.midX, centerY: locked.normalizedRect.midY, width: spanW, height: spanH)
-                dynamicSide = 576
-                lastDynamicResTag = "🎯 0.8B追锁"
+            // 100% 完整全画面输入（彻底移除裁切模式，边缘物体绝不遗漏！）
+            projectedROI = nil
+            if availMB < 340 {
+                mlxQA.releaseMemoryCache()
+                dynamicSide = min(768, searchResPreset.targetLongSide)
+                lastDynamicResTag = "🛡️保命全图\(Int(dynamicSide))"
             } else {
-                switch searchResPreset {
-                case .native1500Band:
-                    if availMB < 340 {
-                        mlxQA.releaseMemoryCache()
-                        dynamicSide = 768
-                        lastDynamicResTag = "🛡️0.8B保命768"
-                    } else if isFloorTargetEarly {
-                        // 地面带 y∈[0.36, 0.98] 高度占 0.62 → 1472 * 0.62 ≈ 928px（宽 832px，100% 1500px 原生密度！）
-                        projectedROI = CGRect(x: 0.0, y: 0.36, width: 1.0, height: 0.62)
-                        dynamicSide = 928
-                        lastDynamicResTag = "⚡1500地面裁带"
-                    } else {
-                        // 中景/墙面/桌面带 y∈[0.14, 0.80] 高度占 0.66 → 1472 * 0.66 ≈ 992px（宽 832px，100% 1500px 原生密度！）
-                        projectedROI = CGRect(x: 0.0, y: 0.14, width: 1.0, height: 0.66)
-                        dynamicSide = 992
-                        lastDynamicResTag = "⚡1500中景裁带"
-                    }
-                case .native1500Full:
-                    dynamicSide = (availMB < 380) ? 1024 : 1472
-                    lastDynamicResTag = "🔬1500全图"
-                case .fast768:
-                    dynamicSide = 768
-                    lastDynamicResTag = "🚀768极速"
-                }
+                dynamicSide = searchResPreset.targetLongSide
+                lastDynamicResTag = searchResPreset.shortTitle
             }
         } else if let locked = lockedVisualTarget {
             let d = locked.distanceMeters ?? 1.2
@@ -1061,10 +1033,10 @@ final class BlindRadarViewModel: ObservableObject {
         let instantFPS = 1000.0 / Double(max(1, res.latencyMs))
         rollingFPS = (rollingFPS <= 0.01) ? instantFPS : (rollingFPS * 0.55 + instantFPS * 0.45)
 
-        // 若已经用 0.8B 1500px 原生密度扫过，绝不再多跑一次多余的远景放大切片！
-        let alreadyNative1500 = isTurbo08 && (searchResPreset == .native1500Band || searchResPreset == .native1500Full)
+        // 0.8B 已经是全图高分辨率直扫，不再多跑多余的局部放大二轮推理！
+        let alreadyHighResFull = isTurbo08
         let isFarOpenView = (zoneDepth.centerMeters == nil) || (zoneDepth.centerMeters! >= 1.45)
-        let shouldEscalateToFarZoom = !alreadyNative1500
+        let shouldEscalateToFarZoom = !alreadyHighResFull
             && !res.found
             && lockedVisualTarget == nil
             && isFarOpenView

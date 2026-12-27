@@ -105,27 +105,35 @@ enum ScanTier: String, CaseIterable, Identifiable {
     }
 }
 
-/// 0.8B / 2B 端侧实时寻物分辨率档位（支持 1500px 原生像素密度无损裁带提速 vs 1500px 全图原寸实测）
+/// 端侧实时寻物全图分辨率档位（100% 完整全画面无裁切，绝不漏掉边缘物品）
 enum SearchResolutionPreset: String, CaseIterable, Identifiable {
-    case native1500Band = "1500_band"
-    case native1500Full = "1500_full"
-    case fast768 = "768_fast"
+    case full1500 = "1500_full"
+    case full1024 = "1024_full"
+    case full768 = "768_full"
 
     var id: String { rawValue }
 
     var shortTitle: String {
         switch self {
-        case .native1500Band: return "⚡1500裁带"
-        case .native1500Full: return "🔬1500全图"
-        case .fast768: return "🚀768极速"
+        case .full1500: return "🔬1500全图"
+        case .full1024: return "📐1024全图"
+        case .full768: return "🚀768全图"
+        }
+    }
+
+    var targetLongSide: CGFloat {
+        switch self {
+        case .full1500: return 1472
+        case .full1024: return 1024
+        case .full768: return 768
         }
     }
 
     var detailDescription: String {
         switch self {
-        case .native1500Band: return "1500px 原生密度（去死区提速，冲击 1+ FPS）"
-        case .native1500Full: return "1500px 全图原寸（832×1472 无裁切实测）"
-        case .fast768: return "768px 极速全图（448×768 2+ FPS）"
+        case .full1500: return "1500px 完整全图（832×1472 零裁切）"
+        case .full1024: return "1024px 完整全图（576×1024 零裁切）"
+        case .full768: return "768px 完整全图（448×768 零裁切）"
         }
     }
 }

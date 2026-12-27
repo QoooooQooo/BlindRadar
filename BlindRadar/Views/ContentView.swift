@@ -78,6 +78,19 @@ struct ContentView: View {
                 // 清屏透视调试模式：隐藏全部面板，只留右上角极简恢复/AR锚点小胶囊 + 底部1行半透明识别字幕
                 VStack {
                     HStack(spacing: 8) {
+                        if vm.lastInferenceMs > 0 || vm.activeSearchTarget != nil {
+                            Text(
+                                vm.lastInferenceMs > 0
+                                    ? String(format: "⚡ %.2f FPS · %dms · %@", vm.rollingFPS, vm.lastInferenceMs, vm.lastInputDimsText)
+                                    : "⚡ 测速中..."
+                            )
+                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Color.black.opacity(0.75))
+                            .cornerRadius(10)
+                        }
                         if vm.showARAnchors {
                             SpatialRadarMinimapView(
                                 userPosXZ: vm.minimapUserPosXZ,
@@ -167,6 +180,9 @@ struct ContentView: View {
                 VStack(spacing: 5) {
                     topStatusBar
                     vlmSwitcherBar
+                    if vm.activeSearchTarget != nil || vm.lastInferenceMs > 0 {
+                        livePerformanceFPSBar
+                    }
                     if vm.showARAnchors || vm.isSceneMappingEnabled || vm.activeSearchTarget != nil || vm.isRecordingDataset {
                         camera3DCoordinateHUD
                     }
@@ -400,6 +416,49 @@ struct ContentView: View {
         }
         .onAppear { vm.start() }
         .onDisappear { vm.stop() }
+    }
+
+    // MARK: - 独立全宽大号实时 FPS / 毫秒耗时 / 像素尺寸仪表条（绝不被顶部按钮挤压遮挡！）
+
+    private var livePerformanceFPSBar: some View {
+        HStack(spacing: 10) {
+            if vm.lastInferenceMs > 0 {
+                Text(String(format: "⚡ %.2f FPS", vm.rollingFPS))
+                    .font(.system(size: 16, weight: .heavy, design: .monospaced))
+                    .foregroundColor(vm.rollingFPS >= 1.0 ? .green : .yellow)
+                Text("\(vm.lastInferenceMs) ms")
+                    .font(.system(size: 14, weight: .bold, design: .monospaced))
+                    .foregroundColor(.cyan)
+                if !vm.lastInputDimsText.isEmpty {
+                    Text(vm.lastInputDimsText)
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                }
+            } else {
+                ProgressView()
+                    .scaleEffect(0.75)
+                    .tint(.yellow)
+                Text("正在等待首帧测速（\(vm.selectedQAModel.shortTitle) · \(vm.searchResPreset.shortTitle)）")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.yellow)
+            }
+            Spacer(minLength: 4)
+            Text(vm.selectedQAModel.shortTitle)
+                .font(.system(size: 11, weight: .bold))
+                .foregroundColor(.black)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.cyan)
+                .cornerRadius(5)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.black.opacity(0.84))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(vm.rollingFPS >= 1.0 ? Color.green.opacity(0.85) : Color.yellow.opacity(0.75), lineWidth: 1.3)
+        )
+        .cornerRadius(9)
     }
 
     // MARK: - 实时镜头 3D 空间坐标 HUD（随时查看人蹲下/移动相对 (0,0,0) 原点的精确 X/Y/Z 与偏航/俯仰！）
