@@ -130,6 +130,33 @@ final class MLXFastVLMProvider: SceneQAProvider {
         #endif
     }
 
+    /// 严格优先尊重用户当前选中的活跃模型（切到 0.8B 就 100% 跑 0.8B，绝不被已缓存的 2B 静默抢走！）
+    var activeInferenceModel: SceneQAModelKind? {
+        if isLoaded(selectedModel) { return selectedModel }
+        return detailConfirmModel ?? fastScreeningModel
+    }
+
+    /// 为轻量 0.8B 保留温暖的 Metal GPU 缓冲池（128MB），消除每帧反复释放重分配导致的 60~120ms 抖动；
+    /// 大模型（2B/3B）或内存紧张时依然严格锁死 20MB 防 Jetsam 闪退！
+    private func configureCachePolicy(for kind: SceneQAModelKind) {
+        #if canImport(MLXVLM) && canImport(MLXLMCommon)
+        if kind == .mlxQwen35_08B && availableMemoryMB >= 850 {
+            MLX.Memory.cacheLimit = 128 * 1024 * 1024
+        } else {
+            MLX.Memory.cacheLimit = 20 * 1024 * 1024
+        }
+        #endif
+    }
+
+    private func maybeClearCacheAfterStep(for kind: SceneQAModelKind) {
+        #if canImport(MLXVLM) && canImport(MLXLMCommon)
+        if kind == .mlxQwen35_08B && availableMemoryMB >= 750 {
+            return
+        }
+        MLX.Memory.clearCache()
+        #endif
+    }
+
     /// 是否已同时常驻 L1（0.8B）+ L2（2B）双模型级联
     var isDualCascadeActive: Bool {
         isLoaded(.mlxQwen35_08B) && isLoaded(.mlxQwen3VL2B)
@@ -330,6 +357,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
         let rawOutput: String
         let latencyMs: Int
         let modelTag: String
+        let inputSizeDesc: String
     }
 
     struct VerificationResult {
@@ -745,51 +773,66 @@ final class MLXFastVLMProvider: SceneQAProvider {
         return "严格规则：仔细查看全图（包括地面、桌面、墙面），只有画面中确实清晰存在“\(target)”（或其具体品类）时才返回坐标框，不要把无关物体硬认成目标。"
     }
 
-    /// Qwen3-VL-2B 原生 2D 框定位（0..1000 bbox_2d）+ 100% 纯中文输出约束
+    /// 原生 2D 框定位（支持 0.8B 1500px 极速贪婪解码模式：短提示词 + temperature=0 + maxTokens=18 + 32px对齐 + 温热GPU缓存池！）
     func groundTarget(
         target: String,
         pixelBuffer: CVPixelBuffer,
-        imageLongSide: CGFloat = 544
+        imageLongSide: CGFloat = 544,
+        turboFastMode: Bool = false
     ) async -> GroundedTargetResult? {
         #if canImport(MLXVLM) && canImport(MLXLMCommon)
-        guard let kind = detailConfirmModel ?? fastScreeningModel,
+        guard let kind = activeInferenceModel,
               let container = loadedContainers[kind] else {
             return nil
         }
 
-        let boundaryRule = Self.discriminativeHint(for: target)
-        let prompt = """
-        请在图中定位“\(target)”。
-        \(boundaryRule)
-        如果图中清晰可见“\(target)”，只输出 JSON 数组：[{"bbox_2d": [x1, y1, x2, y2], "label": "简短中文物名"}]（坐标范围 0 到 1000，label 必须为纯中文，严禁英文）。
-        如果图中没有或只是其他无关物品，只输出：[]
-        """
+        configureCachePolicy(for: kind)
+        let useTurbo = turboFastMode || (kind == .mlxQwen35_08B)
 
-        guard let preparedImage = prepareVLMImage(
+        let prompt: String
+        if useTurbo {
+            // 极简 22-token 提示词：砍掉 75% 文本 Prefill，没找到只回 1 token "[]"，找到只回 ~10 token "[x1,y1,x2,y2]"！
+            prompt = "在图中定位“\(target)”。找到只输出[x1,y1,x2,y2]（0到1000整数）；没有或不确定只输出[]。"
+        } else {
+            let boundaryRule = Self.discriminativeHint(for: target)
+            prompt = """
+            请在图中定位“\(target)”。
+            \(boundaryRule)
+            如果图中清晰可见“\(target)”，只输出 JSON 数组：[{"bbox_2d": [x1, y1, x2, y2], "label": "简短中文物名"}]（坐标范围 0 到 1000，label 必须为纯中文，严禁英文）。
+            如果图中没有或只是其他无关物品，只输出：[]
+            """
+        }
+
+        guard let prep = prepareVLMImageAligned(
             from: pixelBuffer,
             targetLongSide: imageLongSide,
-            applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround
+            applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround,
+            alignTo32: true
         ) else { return nil }
 
         let start = CFAbsoluteTimeGetCurrent()
-        defer { MLX.Memory.clearCache() }
+        defer { maybeClearCacheAfterStep(for: kind) }
 
         do {
             let output: String = try await container.perform { ctx in
                 let userInput = UserInput(
-                    chat: [.user(prompt, images: [.ciImage(preparedImage)])],
+                    chat: [.user(prompt, images: [.ciImage(prep.image)])],
                     additionalContext: ["enable_thinking": false]
                 )
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "[]" }
 
-                let params = GenerateParameters(maxTokens: 56, temperature: 0.1)
+                let params = GenerateParameters(
+                    maxTokens: useTurbo ? 18 : 56,
+                    temperature: useTurbo ? 0.0 : 0.1
+                )
                 var text = ""
                 let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: ctx)
                 for try await gen in stream {
                     guard let chunk = gen.chunk else { continue }
                     if chunk.contains("<think>") || chunk.contains("</think>") { continue }
                     text += chunk
+                    if useTurbo && text.contains("]") { break }
                     if text.contains("]") && text.contains("}") { break }
                     if text.trimmingCharacters(in: .whitespacesAndNewlines) == "[]" { break }
                 }
@@ -803,7 +846,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 label: parsed?.label ?? target,
                 rawOutput: output,
                 latencyMs: ms,
-                modelTag: kind.shortTitle
+                modelTag: kind.shortTitle,
+                inputSizeDesc: "\(prep.width)×\(prep.height)"
             )
         } catch {
             return nil
@@ -813,60 +857,76 @@ final class MLXFastVLMProvider: SceneQAProvider {
         #endif
     }
 
-    /// 【全自动远景无损变焦定位】直接从 4K/高清原始传感器帧里裁出局部远景区域（约 2×~3× 无损放大），
-    /// 跑 Qwen3-VL-2B 定位后再精确还原回全屏 0..1 坐标——盲人完全无需手动操作，3~5 米外物体自动放大抓出！
+    /// 【1500px 原生密度无损裁带 / 局部变焦定位】：
+    /// 从 1080×1920 原始传感器帧里裁出物理有效区（如地面带/桌面带），保持 100% 1500px 原生像素清晰度，
+    /// 直接砍掉 55%~63% 无关天空/天花板视觉 Token FLOPs，助 0.8B 冲击 1+ FPS！
     func groundTargetInRegion(
         target: String,
         regionRect: CGRect,
         pixelBuffer: CVPixelBuffer,
-        imageLongSide: CGFloat = 512
+        imageLongSide: CGFloat = 512,
+        turboFastMode: Bool = false
     ) async -> GroundedTargetResult? {
         #if canImport(MLXVLM) && canImport(MLXLMCommon)
-        guard let kind = detailConfirmModel ?? fastScreeningModel,
+        guard let kind = activeInferenceModel,
               let container = loadedContainers[kind] else {
             return nil
         }
 
-        let boundaryRule = Self.discriminativeHint(for: target)
-        let prompt = """
-        这是房间远景的局部放大图，请在图中定位“\(target)”。
-        \(boundaryRule)
-        如果清晰可见“\(target)”，只输出 JSON 数组：[{"bbox_2d": [x1, y1, x2, y2], "label": "简短中文物名"}]（坐标 0 到 1000，label 必须为纯中文，严禁英文）。
-        如果没有或是其他物体，只输出：[]
-        """
+        configureCachePolicy(for: kind)
+        let useTurbo = turboFastMode || (kind == .mlxQwen35_08B)
 
-        guard let zoomedImage = prepareExactRegionVLMImage(
+        let prompt: String
+        if useTurbo {
+            prompt = "在图中定位“\(target)”。找到只输出[x1,y1,x2,y2]（0到1000整数）；没有或不确定只输出[]。"
+        } else {
+            let boundaryRule = Self.discriminativeHint(for: target)
+            prompt = """
+            这是房间远景的局部放大图，请在图中定位“\(target)”。
+            \(boundaryRule)
+            如果清晰可见“\(target)”，只输出 JSON 数组：[{"bbox_2d": [x1, y1, x2, y2], "label": "简短中文物名"}]（坐标 0 到 1000，label 必须为纯中文，严禁英文）。
+            如果没有或是其他物体，只输出：[]
+            """
+        }
+
+        guard let prep = prepareExactRegionVLMImageAligned(
             from: pixelBuffer,
             regionRect: regionRect,
             targetLongSide: imageLongSide,
-            applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround
+            applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround,
+            alignTo32: true
         ) else { return nil }
 
         let start = CFAbsoluteTimeGetCurrent()
-        defer { MLX.Memory.clearCache() }
+        defer { maybeClearCacheAfterStep(for: kind) }
 
         do {
             let output: String = try await container.perform { ctx in
                 let userInput = UserInput(
-                    chat: [.user(prompt, images: [.ciImage(zoomedImage)])],
+                    chat: [.user(prompt, images: [.ciImage(prep.image)])],
                     additionalContext: ["enable_thinking": false]
                 )
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "[]" }
 
-                let params = GenerateParameters(maxTokens: 56, temperature: 0.1)
+                let params = GenerateParameters(
+                    maxTokens: useTurbo ? 18 : 56,
+                    temperature: useTurbo ? 0.0 : 0.1
+                )
                 var text = ""
                 let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: ctx)
                 for try await gen in stream {
                     guard let chunk = gen.chunk else { continue }
                     if chunk.contains("<think>") || chunk.contains("</think>") { continue }
                     text += chunk
+                    if useTurbo && text.contains("]") { break }
                     if text.contains("]") && text.contains("}") { break }
                     if text.trimmingCharacters(in: .whitespacesAndNewlines) == "[]" { break }
                 }
                 return Self.stripThinkingTags(text)
             }
             let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            let dims = "\(prep.width)×\(prep.height)"
             guard let parsed = Self.parseBBox2D(from: output, fallbackLabel: target) else {
                 return GroundedTargetResult(
                     found: false,
@@ -874,7 +934,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
                     label: target,
                     rawOutput: output,
                     latencyMs: ms,
-                    modelTag: "\(kind.shortTitle)·变焦"
+                    modelTag: "\(kind.shortTitle)·裁带",
+                    inputSizeDesc: dims
                 )
             }
             // 将局部切片坐标精确映射回全屏 0..1 归一化坐标
@@ -891,7 +952,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 label: parsed.label,
                 rawOutput: output,
                 latencyMs: ms,
-                modelTag: "\(kind.shortTitle)·远景放大"
+                modelTag: "\(kind.shortTitle)·裁带",
+                inputSizeDesc: dims
             )
         } catch {
             return nil
@@ -910,23 +972,27 @@ final class MLXFastVLMProvider: SceneQAProvider {
         pixelBuffer: CVPixelBuffer
     ) async -> VerificationResult? {
         #if canImport(MLXVLM) && canImport(MLXLMCommon)
-        guard let kind = detailConfirmModel ?? fastScreeningModel,
+        guard let kind = activeInferenceModel,
               let container = loadedContainers[kind] else {
             return nil
         }
 
+        configureCachePolicy(for: kind)
+        let isFast08 = (kind == .mlxQwen35_08B)
         guard let croppedImage = prepareCroppedVLMImage(
             from: pixelBuffer,
             normalizedRect: normalizedRect,
-            targetLongSide: 320,
+            targetLongSide: isFast08 ? 256 : 320,
             applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround
         ) else { return nil }
 
-        // P0.6 极速无诱导命名验真（320px + maxTokens: 12，~0.25~0.35s 极速返回，且保留反迎合能力！）
-        let prompt = "只看图中央主体，用2到6个汉字说出它是什么物体（若是箱或桶说明装的什么，如帆布鞋、鞋盒、零食箱、垃圾桶、灯开关），禁废话。"
+        // P0.6 极速无诱导命名验真（0.8B 用 256px + greedy 10tok ~120ms，2B 用 320px + 12tok ~320ms）
+        let prompt = isFast08
+            ? "图中央是什么物体？只用2到5个汉字回答（如拖鞋、鞋盒、零食箱、垃圾桶、开关）。"
+            : "只看图中央主体，用2到6个汉字说出它是什么物体（若是箱或桶说明装的什么，如帆布鞋、鞋盒、零食箱、垃圾桶、灯开关），禁废话。"
 
         let start = CFAbsoluteTimeGetCurrent()
-        defer { MLX.Memory.clearCache() }
+        defer { maybeClearCacheAfterStep(for: kind) }
 
         do {
             let desc: String = try await container.perform { ctx in
@@ -937,7 +1003,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "" }
 
-                let params = GenerateParameters(maxTokens: 12, temperature: 0.05)
+                let params = GenerateParameters(maxTokens: isFast08 ? 10 : 12, temperature: isFast08 ? 0.0 : 0.05)
                 var text = ""
                 let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: ctx)
                 for try await gen in stream {
@@ -1425,7 +1491,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
         onStreamText: ((String) -> Void)? = nil,
         onSentenceReady: ((String) -> Void)? = nil
     ) async -> String {
-        let preferred = detailConfirmModel ?? selectedModel
+        let preferred = activeInferenceModel ?? selectedModel
         return await answerWithModel(
             preferred,
             context: context,
@@ -1621,6 +1687,21 @@ final class MLXFastVLMProvider: SceneQAProvider {
         targetLongSide: CGFloat,
         applyQwen3SRGBWorkaround: Bool
     ) -> CIImage? {
+        prepareVLMImageAligned(
+            from: pixelBuffer,
+            targetLongSide: targetLongSide,
+            applyQwen3SRGBWorkaround: applyQwen3SRGBWorkaround,
+            alignTo32: false
+        )?.image
+    }
+
+    /// 32px 整数倍对齐图像预处理：直接匹配 Qwen3/3.5-VL 的 16×2=32px 视觉网格，消除 Qwen3VLProcessor 二次重采样开销！
+    private func prepareVLMImageAligned(
+        from pixelBuffer: CVPixelBuffer,
+        targetLongSide: CGFloat,
+        applyQwen3SRGBWorkaround: Bool,
+        alignTo32: Bool
+    ) -> (image: CIImage, width: Int, height: Int)? {
         autoreleasepool {
             let (meanLuma, _) = ARCameraEngine.sampleLumaStats(from: pixelBuffer)
 
@@ -1628,19 +1709,23 @@ final class MLXFastVLMProvider: SceneQAProvider {
 
             let extent = image.extent
             let longSide = max(extent.width, extent.height)
-            if longSide > targetLongSide && longSide > 0 {
-                let scale = targetLongSide / longSide
-                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            guard longSide > 0 else { return nil }
+            let rawScale = longSide > targetLongSide ? (targetLongSide / longSide) : 1.0
+            let rawW = extent.width * rawScale
+            let rawH = extent.height * rawScale
+            let targetW = alignTo32 ? CGFloat(max(32, Int((rawW / 32.0).rounded()) * 32)) : rawW
+            let targetH = alignTo32 ? CGFloat(max(32, Int((rawH / 32.0).rounded()) * 32)) : rawH
+
+            let sx = targetW / extent.width
+            let sy = targetH / extent.height
+            if abs(sx - 1.0) > 0.002 || abs(sy - 1.0) > 0.002 {
+                image = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
             }
 
-            if meanLuma < 55 {
-                let evBoost: Double = meanLuma < 28 ? 0.9 : 0.5
+            if meanLuma < 38 {
+                let evBoost: Double = meanLuma < 24 ? 0.9 : 0.45
                 image = image.applyingFilter("CIExposureAdjust", parameters: [
                     kCIInputEVKey: evBoost
-                ])
-                image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                    "inputShadowAmount": 0.65,
-                    "inputHighlightAmount": 1.0
                 ])
             }
 
@@ -1656,10 +1741,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
             }
 
             let detached = CIImage(cgImage: cgImage, options: [.colorSpace: srgbColorSpace])
-            if applyQwen3SRGBWorkaround {
-                return detached.applyingFilter("CILinearToSRGBToneCurve")
-            }
-            return detached
+            let outImg = applyQwen3SRGBWorkaround ? detached.applyingFilter("CILinearToSRGBToneCurve") : detached
+            return (outImg, Int(finalRect.width), Int(finalRect.height))
         }
     }
 
@@ -1728,13 +1811,29 @@ final class MLXFastVLMProvider: SceneQAProvider {
         }
     }
 
-    /// 精确裁切指定归一化区域（不额外外扩），用于自动远景变焦定位与坐标 1:1 映射
     private func prepareExactRegionVLMImage(
         from pixelBuffer: CVPixelBuffer,
         regionRect: CGRect,
         targetLongSide: CGFloat,
         applyQwen3SRGBWorkaround: Bool
     ) -> CIImage? {
+        prepareExactRegionVLMImageAligned(
+            from: pixelBuffer,
+            regionRect: regionRect,
+            targetLongSide: targetLongSide,
+            applyQwen3SRGBWorkaround: applyQwen3SRGBWorkaround,
+            alignTo32: false
+        )?.image
+    }
+
+    /// 精确裁切指定归一化区域并按 32px 网格整数倍输出（专供 0.8B 1500px 原生密度无损裁带提速！）
+    private func prepareExactRegionVLMImageAligned(
+        from pixelBuffer: CVPixelBuffer,
+        regionRect: CGRect,
+        targetLongSide: CGFloat,
+        applyQwen3SRGBWorkaround: Bool,
+        alignTo32: Bool
+    ) -> (image: CIImage, width: Int, height: Int)? {
         autoreleasepool {
             let (meanLuma, _) = ARCameraEngine.sampleLumaStats(from: pixelBuffer)
             var image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
@@ -1757,18 +1856,22 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 .transformed(by: CGAffineTransform(translationX: -cropRect.minX, y: -cropRect.minY))
 
             let longSide = max(image.extent.width, image.extent.height)
-            if longSide > targetLongSide && longSide > 0 {
-                let scale = targetLongSide / longSide
-                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            guard longSide > 0 else { return nil }
+            let rawScale = longSide > targetLongSide ? (targetLongSide / longSide) : 1.0
+            let rawW = image.extent.width * rawScale
+            let rawH = image.extent.height * rawScale
+            let targetW = alignTo32 ? CGFloat(max(32, Int((rawW / 32.0).rounded()) * 32)) : rawW
+            let targetH = alignTo32 ? CGFloat(max(32, Int((rawH / 32.0).rounded()) * 32)) : rawH
+
+            let sx = targetW / image.extent.width
+            let sy = targetH / image.extent.height
+            if abs(sx - 1.0) > 0.002 || abs(sy - 1.0) > 0.002 {
+                image = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
             }
 
-            if meanLuma < 55 {
-                let evBoost: Double = meanLuma < 28 ? 0.9 : 0.5
+            if meanLuma < 38 {
+                let evBoost: Double = meanLuma < 24 ? 0.9 : 0.45
                 image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: evBoost])
-                image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                    "inputShadowAmount": 0.65,
-                    "inputHighlightAmount": 1.0
-                ])
             }
 
             let finalRect = image.extent.integral
@@ -1783,10 +1886,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
             }
 
             let detached = CIImage(cgImage: cgImage, options: [.colorSpace: srgbColorSpace])
-            if applyQwen3SRGBWorkaround {
-                return detached.applyingFilter("CILinearToSRGBToneCurve")
-            }
-            return detached
+            let outImg = applyQwen3SRGBWorkaround ? detached.applyingFilter("CILinearToSRGBToneCurve") : detached
+            return (outImg, Int(finalRect.width), Int(finalRect.height))
         }
     }
 

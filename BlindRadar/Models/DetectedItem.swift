@@ -105,6 +105,31 @@ enum ScanTier: String, CaseIterable, Identifiable {
     }
 }
 
+/// 0.8B / 2B 端侧实时寻物分辨率档位（支持 1500px 原生像素密度无损裁带提速 vs 1500px 全图原寸实测）
+enum SearchResolutionPreset: String, CaseIterable, Identifiable {
+    case native1500Band = "1500_band"
+    case native1500Full = "1500_full"
+    case fast768 = "768_fast"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .native1500Band: return "⚡1500裁带"
+        case .native1500Full: return "🔬1500全图"
+        case .fast768: return "🚀768极速"
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .native1500Band: return "1500px 原生密度（去死区提速，冲击 1+ FPS）"
+        case .native1500Full: return "1500px 全图原寸（832×1472 无裁切实测）"
+        case .fast768: return "768px 极速全图（448×768 2+ FPS）"
+        }
+    }
+}
+
 /// 用户的固定语音系统指令分类
 enum VoiceIntent: Equatable {
     /// 【最高优先级】停 / 停止 / 取消 / 找到了 / 闭嘴

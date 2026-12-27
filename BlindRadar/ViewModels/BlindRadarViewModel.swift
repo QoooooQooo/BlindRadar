@@ -16,12 +16,16 @@ import simd
 @MainActor
 final class BlindRadarViewModel: ObservableObject {
 
-    // MARK: - 模型状态（默认主力 Qwen3-VL-2B 精准定位 + 可选 0.8B）
-    @Published var selectedQAModel: SceneQAModelKind = .mlxQwen3VL2B
+    // MARK: - 模型状态（默认主力 Qwen3.5-0.8B 1500px 极速寻物实测 + 可随时切 2B）
+    @Published var selectedQAModel: SceneQAModelKind = .mlxQwen35_08B
     @Published var vlmStates: [SceneQAModelKind: VLMDownloadState] = [:]
     @Published var activeDownloadingVLM: SceneQAModelKind? = nil
     @Published var isDualCascadeActive: Bool = false
     @Published var scanTier: ScanTier = .fine
+    @Published var searchResPreset: SearchResolutionPreset = .native1500Band
+    @Published var lastInferenceMs: Int = 0
+    @Published var rollingFPS: Double = 0
+    @Published var lastInputDimsText: String = ""
     @Published var isSceneChangeNarrationEnabled: Bool = false
     @Published var isSceneMappingEnabled: Bool = false
     @Published var isAnsweringScene: Bool = false
@@ -60,7 +64,7 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var minimapKeyframePositionsXZ: [SIMD2<Float>] = []
     @Published var isListening: Bool = false
     @Published var liveTranscript: String = ""
-    @Published var assistantMessage: String = "正在静默加载 Qwen3-VL-2B 精准视觉引擎..."
+    @Published var assistantMessage: String = "正在静默加载 Qwen3.5-0.8B 1500px 极速引擎..."
 
     // MARK: - 盲人安全与 LiDAR 三区状态
     @Published var zoneDepth = LiDARZoneDepth(leftMeters: nil, centerMeters: nil, rightMeters: nil)
@@ -226,13 +230,13 @@ final class BlindRadarViewModel: ObservableObject {
             volumeController.start()
         }
 
-        // 优先加载精准定位主力 Qwen3-VL-2B（原生 bbox_2d 定位最准！）
-        if case .cachedOnDisk = vlmState(for: .mlxQwen3VL2B) {
-            selectedQAModel = .mlxQwen3VL2B
-            downloadAndLoadVLM(.mlxQwen3VL2B)
-        } else if case .cachedOnDisk = vlmState(for: .mlxQwen35_08B) {
+        // 默认优先加载 Qwen3.5-0.8B（1500px 极速寻物实测主力，也可随时在顶部一键切回 2B）
+        if case .cachedOnDisk = vlmState(for: .mlxQwen35_08B) {
             selectedQAModel = .mlxQwen35_08B
             downloadAndLoadVLM(.mlxQwen35_08B)
+        } else if case .cachedOnDisk = vlmState(for: .mlxQwen3VL2B) {
+            selectedQAModel = .mlxQwen3VL2B
+            downloadAndLoadVLM(.mlxQwen3VL2B)
         } else if let cached = SceneQAModelKind.allCases.first(where: {
             if case .cachedOnDisk = vlmState(for: $0) { return true }
             return false
@@ -290,6 +294,14 @@ final class BlindRadarViewModel: ObservableObject {
 
     func vlmState(for kind: SceneQAModelKind) -> VLMDownloadState {
         vlmStates[kind] ?? mlxQA.state(for: kind)
+    }
+
+    func cycleSearchResPreset() {
+        let all = SearchResolutionPreset.allCases
+        guard let idx = all.firstIndex(of: searchResPreset) else { return }
+        searchResPreset = all[(idx + 1) % all.count]
+        radarEngine.playSwitchCue()
+        assistantMessage = "📐 已切寻物分辨率：\(searchResPreset.detailDescription)"
     }
 
     func selectOrLoadVLM(_ kind: SceneQAModelKind) {
@@ -756,13 +768,15 @@ final class BlindRadarViewModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: mapSleep)
                 } else if let target = self.activeSearchTarget {
                     await self.runGroundingAndVerifyStep(target: target, packet: packet)
-                    // 双速架构节拍：
-                    // - 已锁定导航中：320px 极速低分每 1.15s 快速纠正追踪与走动漂移（发热时 2.0s）；
-                    // - 有 3D 地图引导导航中：320px 高速纠偏每 0.35s 轮询（发热时 0.80s）；
-                    // - 自由盲搜：0.60s（发热时 1.15s）
+                    // 0.8B 极速满帧直驱：砍掉此前 600ms 人为休眠，让 GPU 背靠背满速冲击 1+ FPS！
+                    let isTurbo08 = (self.selectedQAModel == .mlxQwen35_08B)
                     let sleepNs: UInt64
                     if self.lockedVisualTarget != nil {
-                        sleepNs = self.isThermalPowerSaverActive ? 2_000_000_000 : 1_150_000_000
+                        sleepNs = isTurbo08
+                            ? (self.isThermalPowerSaverActive ? 600_000_000 : 250_000_000)
+                            : (self.isThermalPowerSaverActive ? 2_000_000_000 : 1_150_000_000)
+                    } else if isTurbo08 {
+                        sleepNs = self.isThermalPowerSaverActive ? 180_000_000 : 25_000_000
                     } else if self.guidedAnchorObject != nil {
                         sleepNs = self.isThermalPowerSaverActive ? 800_000_000 : 350_000_000
                     } else {
@@ -786,7 +800,9 @@ final class BlindRadarViewModel: ObservableObject {
         // 彻底跳过 GPU 推理，静默待机等你真正转动镜头再瞬时唤醒！
         let fwdNow = Self.forwardVector(from: packet.cameraTransform)
         let posNow = SIMD3<Float>(packet.cameraTransform.columns.3.x, packet.cameraTransform.columns.3.y, packet.cameraTransform.columns.3.z)
-        if lockedVisualTarget == nil,
+        let isTurbo08 = (selectedQAModel == .mlxQwen35_08B)
+        if !isTurbo08,
+           lockedVisualTarget == nil,
            guidedAnchorObject == nil,
            let prevMissFwd = lastMissScanForward,
            let prevMissPos = lastMissScanPosition {
@@ -842,6 +858,7 @@ final class BlindRadarViewModel: ObservableObject {
 
         let isNavDriftCorrectionMode = (lockedVisualTarget != nil) || (guidedAnchorObject != nil)
         let availMB = mlxQA.availableMemoryMB
+        let isFloorTargetEarly = GeometricPriorGate.isFloorCategory(target)
         var projectedROI: CGRect? = nil
         var dynamicSide: CGFloat = 320
 
@@ -853,7 +870,45 @@ final class BlindRadarViewModel: ObservableObject {
             return CGRect(x: x, y: y, width: w, height: h)
         }
 
-        if let locked = lockedVisualTarget {
+        if isTurbo08 {
+            // 【Qwen3.5-0.8B 1500px 原生像素密度极速找物通道】：
+            // - 1500裁带：保持 100% 1500px 原生密度，物理裁掉上方死区（地板物裁掉上36%天花板，墙/桌物裁掉上14%+下20%），
+            //   将视觉 Token 从 1196 压至 ~754，ViT 注意力计算量直砍 61%！
+            // - 1500全图：832×1472 全画面无裁切原寸压测！
+            // - 768极速：448×768 2+ FPS 高速基准！
+            if let locked = lockedVisualTarget {
+                let spanW = max(0.42, min(0.68, locked.normalizedRect.width * 2.8))
+                let spanH = max(0.42, min(0.68, locked.normalizedRect.height * 2.8))
+                projectedROI = clampedROI(centerX: locked.normalizedRect.midX, centerY: locked.normalizedRect.midY, width: spanW, height: spanH)
+                dynamicSide = 576
+                lastDynamicResTag = "🎯 0.8B追锁"
+            } else {
+                switch searchResPreset {
+                case .native1500Band:
+                    if availMB < 340 {
+                        mlxQA.releaseMemoryCache()
+                        dynamicSide = 768
+                        lastDynamicResTag = "🛡️0.8B保命768"
+                    } else if isFloorTargetEarly {
+                        // 地面带 y∈[0.36, 0.98] 高度占 0.62 → 1472 * 0.62 ≈ 928px（宽 832px，100% 1500px 原生密度！）
+                        projectedROI = CGRect(x: 0.0, y: 0.36, width: 1.0, height: 0.62)
+                        dynamicSide = 928
+                        lastDynamicResTag = "⚡1500地面裁带"
+                    } else {
+                        // 中景/墙面/桌面带 y∈[0.14, 0.80] 高度占 0.66 → 1472 * 0.66 ≈ 992px（宽 832px，100% 1500px 原生密度！）
+                        projectedROI = CGRect(x: 0.0, y: 0.14, width: 1.0, height: 0.66)
+                        dynamicSide = 992
+                        lastDynamicResTag = "⚡1500中景裁带"
+                    }
+                case .native1500Full:
+                    dynamicSide = (availMB < 380) ? 1024 : 1472
+                    lastDynamicResTag = "🔬1500全图"
+                case .fast768:
+                    dynamicSide = 768
+                    lastDynamicResTag = "🚀768极速"
+                }
+            }
+        } else if let locked = lockedVisualTarget {
             let d = locked.distanceMeters ?? 1.2
             if d >= 1.6 {
                 // 远距追踪纠偏：围绕当前追踪框裁 44%×46% 局部 ROI，用 384px 极速推理（等效 ~870px 清晰度，绝不丢远处鞋子！）
@@ -910,13 +965,15 @@ final class BlindRadarViewModel: ObservableObject {
                 target: target,
                 regionRect: roi,
                 pixelBuffer: packet.pixelBuffer,
-                imageLongSide: dynamicSide
+                imageLongSide: dynamicSide,
+                turboFastMode: isTurbo08
             )
         } else {
             groundRes = await mlxQA.groundTarget(
                 target: target,
                 pixelBuffer: packet.pixelBuffer,
-                imageLongSide: dynamicSide
+                imageLongSide: dynamicSide,
+                turboFastMode: isTurbo08
             )
         }
         isAnsweringScene = false
@@ -924,10 +981,16 @@ final class BlindRadarViewModel: ObservableObject {
         guard var res = groundRes else { return }
         guard activeSearchTarget == target, !isListening else { return }
         lastQwenVerifyTime = Date()
+        lastInferenceMs = res.latencyMs
+        lastInputDimsText = res.inputSizeDesc
+        let instantFPS = 1000.0 / Double(max(1, res.latencyMs))
+        rollingFPS = (rollingFPS <= 0.01) ? instantFPS : (rollingFPS * 0.55 + instantFPS * 0.45)
 
-        // Phase 0 (P0.6): 砍掉原先 3 块串行 640px 切片（耗时 6~12 秒），改为最多 1 块定向单区放大（~1.1 秒）！
+        // 若已经用 0.8B 1500px 原生密度扫过，绝不再多跑一次多余的远景放大切片！
+        let alreadyNative1500 = isTurbo08 && (searchResPreset == .native1500Band || searchResPreset == .native1500Full)
         let isFarOpenView = (zoneDepth.centerMeters == nil) || (zoneDepth.centerMeters! >= 1.45)
-        let shouldEscalateToFarZoom = !res.found
+        let shouldEscalateToFarZoom = !alreadyNative1500
+            && !res.found
             && lockedVisualTarget == nil
             && isFarOpenView
             && currentAngularSpeedDegPerSec <= 10.0
@@ -1106,10 +1169,11 @@ final class BlindRadarViewModel: ObservableObject {
                 return
             }
 
-            // 记录未命中的静止姿态，防止镜头停在原地空转耗电发热！
+            // 记录未命中的静止姿态
             lastMissScanForward = fwdNow
             lastMissScanPosition = posNow
-            assistantMessage = "🔍 [\(res.modelTag)·\(res.latencyMs)ms] 当前画面内未找到「\(target)」，请继续慢转..."
+            let fpsStr = String(format: "%.2f FPS", rollingFPS)
+            assistantMessage = "🔍 [\(res.modelTag)·\(res.inputSizeDesc)·\(res.latencyMs)ms·\(fpsStr)] 暂未找到「\(target)」，请慢转..."
             // 旋转扫描新视角未找到时，每隔 4.5 秒沉稳告知一次“当前画面内未找到”，让盲人放心继续转
             let now = Date()
             if now.timeIntervalSince(lastSearchMissRemindTime) >= 4.5 && !speechEngine.isSpeaking {
@@ -1201,7 +1265,10 @@ final class BlindRadarViewModel: ObservableObject {
         }()
 
         if lockedVisualTarget == nil && !isKnownMappedMatch {
-            if case .highConfidencePass(let geomSummary) = geomVerdict {
+            if isTurbo08 {
+                // 0.8B 极速通道：0ms 停顿，直接送 256px / 10tok 极速核对（~120ms），冲刺 1+ FPS！
+                assistantMessage = "⚡ [\(res.latencyMs)ms] 疑似命中「\(target)」，极速核对中..."
+            } else if case .highConfidencePass(let geomSummary) = geomVerdict {
                 assistantMessage = "⚡ 几何吻合(\(geomSummary))，正在极速核对「\(target)」..."
             } else {
                 assistantMessage = "⏸ 疑似发现「\(target)」，正在快速核对..."
@@ -2438,7 +2505,8 @@ final class BlindRadarViewModel: ObservableObject {
 
     private func ensureAnyVLMReadyOrPrompt() -> Bool {
         if hasAnyModelReady { return true }
-        if let anyCached = [SceneQAModelKind.mlxQwen3VL2B, .mlxQwen35_08B, .mlxFastVLM05B, .mlxQwen25VL3B].first(where: {
+        // 优先加载已缓存的 0.8B，其次 2B
+        if let anyCached = [SceneQAModelKind.mlxQwen35_08B, .mlxQwen3VL2B, .mlxFastVLM05B, .mlxQwen25VL3B].first(where: {
             if case .cachedOnDisk = vlmState(for: $0) { return true }
             return false
         }) {

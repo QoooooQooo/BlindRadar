@@ -502,6 +502,20 @@ struct ContentView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
                 Button {
+                    vm.cycleSearchResPreset()
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(vm.searchResPreset.shortTitle)
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.orange)
+                    .cornerRadius(8)
+                }
+
+                Button {
                     vm.toggleDatasetRecording()
                 } label: {
                     HStack(spacing: 3) {
@@ -728,9 +742,14 @@ struct ContentView: View {
         let l = vm.zoneDepth.leftMeters.map { String(format: "%.1fm", $0) } ?? "--"
         let c = vm.zoneDepth.centerMeters.map { String(format: "%.1fm", $0) } ?? "--"
         let r = vm.zoneDepth.rightMeters.map { String(format: "%.1fm", $0) } ?? "--"
+        if vm.activeSearchTarget != nil && vm.lastInferenceMs > 0 {
+            let fpsStr = String(format: "%.2fFPS", vm.rollingFPS)
+            let dim = vm.lastInputDimsText.isEmpty ? "" : "(\(vm.lastInputDimsText))"
+            return "\(vm.lastDynamicResTag)\(dim) · \(vm.lastInferenceMs)ms · \(fpsStr) · 中\(c)"
+        }
         let modeText = (vm.activeSearchTarget != nil || vm.isSceneMappingEnabled)
             ? vm.lastDynamicResTag
-            : "文字\(vm.captionCards.count)视角/\(vm.rememberedAnchors.count)锚"
+            : "\(vm.searchResPreset.shortTitle) · \(vm.rememberedAnchors.count)锚"
         return "\(modeText) · 左\(l)|中\(c)|右\(r)"
     }
 
