@@ -2667,9 +2667,11 @@ final class BlindRadarViewModel: ObservableObject {
         let handleClause: (String) -> Void = { [weak self] rawClause in
             guard let self = self, !self.isListening else { return }
             if isBackgroundLoop && !self.isSceneChangeNarrationEnabled && self.activeSearchTarget == nil { return }
-            if rawClause.contains("[室内房间]") { self.detectedEnvironmentBadge = "室内房间" }
-            else if rawClause.contains("[建筑内部]") { self.detectedEnvironmentBadge = "建筑内部" }
-            else if rawClause.contains("[室外户外]") { self.detectedEnvironmentBadge = "室外户外" }
+            if rawClause.contains("[居家/酒店]") || rawClause.contains("[室内房间]") { self.detectedEnvironmentBadge = "居家/酒店" }
+            else if rawClause.contains("[交通枢纽]") { self.detectedEnvironmentBadge = "交通枢纽" }
+            else if rawClause.contains("[写字楼/图书馆]") || rawClause.contains("[建筑内部]") { self.detectedEnvironmentBadge = "写字楼/图书馆" }
+            else if rawClause.contains("[商场购物]") { self.detectedEnvironmentBadge = "商场购物" }
+            else if rawClause.contains("[室外道路]") || rawClause.contains("[室外户外]") { self.detectedEnvironmentBadge = "室外道路" }
 
             let spoken = rawClause
                 .replacingOccurrences(of: "[", with: "")
@@ -2712,9 +2714,11 @@ final class BlindRadarViewModel: ObservableObject {
         assistantMessage = answer
         // 把单次识图/问答的摘要同步记到 2 分钟时空缓存，并写入 DebugLogs 以便随时拉取户外实测数据与截帧复盘！
         let cleanForMem = answer.replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
-        if cleanForMem.contains("[室内房间]") { detectedEnvironmentBadge = "室内房间" }
-        else if cleanForMem.contains("[建筑内部]") { detectedEnvironmentBadge = "建筑内部" }
-        else if cleanForMem.contains("[室外户外]") { detectedEnvironmentBadge = "室外户外" }
+        if cleanForMem.contains("[居家/酒店]") || cleanForMem.contains("[室内房间]") { detectedEnvironmentBadge = "居家/酒店" }
+        else if cleanForMem.contains("[交通枢纽]") { detectedEnvironmentBadge = "交通枢纽" }
+        else if cleanForMem.contains("[写字楼/图书馆]") || cleanForMem.contains("[建筑内部]") { detectedEnvironmentBadge = "写字楼/图书馆" }
+        else if cleanForMem.contains("[商场购物]") { detectedEnvironmentBadge = "商场购物" }
+        else if cleanForMem.contains("[室外道路]") || cleanForMem.contains("[室外户外]") { detectedEnvironmentBadge = "室外道路" }
         spatialMemory.attachSummaryToLatestKeyframe(cleanForMem)
 
         let modeTag: String = {

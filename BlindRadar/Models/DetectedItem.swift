@@ -142,11 +142,13 @@ enum SearchResolutionPreset: String, CaseIterable, Identifiable {
     }
 }
 
-/// 场景环境分类（全景导览先判室内房间 / 建筑内部 / 室外户外，也可手动锁定）
+/// 场景环境分类（一期重点覆盖 5 大高频刚需场景：居家/酒店、交通枢纽、写字楼/图书馆、商场、室外道路，默认自动判断也可一键锁定）
 enum SceneEnvironmentMode: String, CaseIterable, Identifiable {
     case auto = "auto"
-    case indoorRoom = "indoor_room"
-    case indoorBuilding = "indoor_building"
+    case homeHotel = "home_hotel"
+    case transitHub = "transit_hub"
+    case officeLibrary = "office_library"
+    case mall = "mall"
     case outdoor = "outdoor"
 
     var id: String { rawValue }
@@ -154,18 +156,22 @@ enum SceneEnvironmentMode: String, CaseIterable, Identifiable {
     var shortTitle: String {
         switch self {
         case .auto: return "🌐自动场景"
-        case .indoorRoom: return "🏠室内房间"
-        case .indoorBuilding: return "🏢建筑内部"
-        case .outdoor: return "🛣️室外户外"
+        case .homeHotel: return "🏠居家/酒店"
+        case .transitHub: return "🚆交通枢纽"
+        case .officeLibrary: return "🏢写字楼/图书馆"
+        case .mall: return "🛍️商场"
+        case .outdoor: return "🛣️室外道路"
         }
     }
 
     var voiceTitle: String {
         switch self {
-        case .auto: return "自动识别室内外场景"
-        case .indoorRoom: return "室内房间模式"
-        case .indoorBuilding: return "建筑内部导视模式"
-        case .outdoor: return "室外避障与招牌模式"
+        case .auto: return "自动识别五大场景"
+        case .homeHotel: return "居家与酒店房间模式"
+        case .transitHub: return "机场车站交通枢纽模式"
+        case .officeLibrary: return "写字楼与图书馆模式"
+        case .mall: return "商场购物中心模式"
+        case .outdoor: return "室外道路避障模式"
         }
     }
 }
