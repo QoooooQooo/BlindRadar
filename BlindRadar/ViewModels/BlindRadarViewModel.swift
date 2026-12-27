@@ -1225,9 +1225,17 @@ final class BlindRadarViewModel: ObservableObject {
                 return
             }
 
-            // 记录未命中的静止姿态
+            // 记录未命中的静止姿态 + 写入诊断日志（便于随时查清模型原始输出、分辨率、耗时和剩余内存）
             lastMissScanForward = fwdNow
             lastMissScanPosition = posNow
+            ScanDebugLogger.shared.logEvent(type: "search_ground_miss", details: [
+                "target": target,
+                "rawOutput": res.rawOutput,
+                "latencyMs": res.latencyMs,
+                "dims": res.inputSizeDesc,
+                "model": res.modelTag,
+                "availMB": availMB
+            ])
             let fpsStr = String(format: "%.2f FPS", rollingFPS)
             assistantMessage = "🔍 [\(res.modelTag)·\(res.inputSizeDesc)·\(res.latencyMs)ms·\(fpsStr)] 暂未找到「\(target)」，请慢转..."
             // 旋转扫描新视角未找到时，每隔 4.5 秒沉稳告知一次“当前画面内未找到”，让盲人放心继续转

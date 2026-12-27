@@ -145,8 +145,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
         let avail = availableMemoryMB
         if kind == .mlxQwen35_08B && avail >= 2200 {
             MLX.Memory.cacheLimit = 96 * 1024 * 1024
-        } else if kind == .mlxQwen35_08B && avail >= 950 {
-            MLX.Memory.cacheLimit = 48 * 1024 * 1024
+        } else if kind == .mlxQwen35_08B && avail >= 750 {
+            MLX.Memory.cacheLimit = 32 * 1024 * 1024
         } else {
             MLX.Memory.cacheLimit = 16 * 1024 * 1024
         }
@@ -155,7 +155,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
 
     private func maybeClearCacheAfterStep(for kind: SceneQAModelKind) {
         #if canImport(MLXVLM) && canImport(MLXLMCommon)
-        if kind == .mlxQwen35_08B && availableMemoryMB >= 950 {
+        if kind == .mlxQwen35_08B && availableMemoryMB >= 750 {
             return
         }
         MLX.Memory.clearCache()
@@ -827,9 +827,13 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "[]" }
 
-                let useQuantizedKV = (kind == .mlxQwen3VL2B || kind == .mlxQwen25VL3B || self.availableMemoryMB < 900)
+                // 0.8B 仅有 6 层 Attention（15MB KV），保持原生 Metal FlashAttention 零损耗最快；
+                // 2B/3B 有 28 层 Attention（141MB KV），开启 8-bit KV 量化减半显存！
+                // 关键修复：Qwen3.5 每个数字单独占 1 token，加上原生 ```json\n[\n\t{"bbox_2d": [ 前缀约需 31 tokens，
+                // 之前 maxTokens=18 会在 [x1, y 处拦腰截断导致几乎所有物品解析失败！现放宽至 44 并保留首个 "]" 立即早停！
+                let useQuantizedKV = (kind == .mlxQwen3VL2B || kind == .mlxQwen25VL3B)
                 let params = GenerateParameters(
-                    maxTokens: useTurbo ? 18 : 56,
+                    maxTokens: useTurbo ? 44 : 68,
                     kvBits: useQuantizedKV ? 8 : nil,
                     kvGroupSize: 64,
                     quantizedKVStart: 256,
@@ -859,6 +863,12 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 inputSizeDesc: "\(prep.width)×\(prep.height)"
             )
         } catch {
+            print("[BlindRadar] groundTarget error=\(error)")
+            ScanDebugLogger.shared.logEvent(type: "ground_error", details: [
+                "target": target,
+                "error": error.localizedDescription,
+                "availMB": self.availableMemoryMB
+            ])
             return nil
         }
         #else
@@ -918,9 +928,9 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "[]" }
 
-                let useQuantizedKV = (kind == .mlxQwen3VL2B || kind == .mlxQwen25VL3B || self.availableMemoryMB < 900)
+                let useQuantizedKV = (kind == .mlxQwen3VL2B || kind == .mlxQwen25VL3B)
                 let params = GenerateParameters(
-                    maxTokens: useTurbo ? 18 : 56,
+                    maxTokens: useTurbo ? 44 : 68,
                     kvBits: useQuantizedKV ? 8 : nil,
                     kvGroupSize: 64,
                     quantizedKVStart: 256,
@@ -999,10 +1009,10 @@ final class MLXFastVLMProvider: SceneQAProvider {
             applyQwen3SRGBWorkaround: kind.needsQwen3SRGBWorkaround
         ) else { return nil }
 
-        // P0.6 极速无诱导命名验真（0.8B 用 256px + greedy 10tok ~120ms，2B 用 320px + 12tok ~320ms）
+        // P0.6 无诱导极速命名验真（绝不在提示词里塞“鞋盒/零食箱”等负样本词诱导误判！）
         let prompt = isFast08
-            ? "图中央是什么物体？只用2到5个汉字回答（如拖鞋、鞋盒、零食箱、垃圾桶、开关）。"
-            : "只看图中央主体，用2到6个汉字说出它是什么物体（若是箱或桶说明装的什么，如帆布鞋、鞋盒、零食箱、垃圾桶、灯开关），禁废话。"
+            ? "图中央主体是什么物品？请直接用2到5个常用中文名回答，不要废话。"
+            : "只看图中央主体，用2到6个汉字说出它是什么物品（若是箱或桶说明装的什么），禁废话。"
 
         let start = CFAbsoluteTimeGetCurrent()
         defer { maybeClearCacheAfterStep(for: kind) }
@@ -1060,12 +1070,28 @@ final class MLXFastVLMProvider: SceneQAProvider {
         }
 
         if target.contains("鞋") {
-            // P0.2：明确排除鞋盒/鞋柜/鞋架/鞋拔/鞋垫等包含“鞋”字的非鞋子物体！
+            let hasActualShoe = d.contains("鞋子") || d.contains("拖鞋") || d.contains("运动鞋") || d.contains("帆布鞋") || d.contains("凉鞋") || d.contains("皮鞋") || d.contains("球鞋") || d.contains("靴") || d.contains("shoe") || d.contains("slipper") || d.contains("sneaker")
+            if hasActualShoe { return true }
+            // P0.2：明确排除纯鞋盒/鞋柜/鞋架/鞋拔/鞋垫等不含鞋子的物体
             let shoeRejects = ["鞋盒", "鞋柜", "鞋架", "鞋拔", "鞋垫", "纸盒", "纸箱", "快递盒", "桌子", "电话", "塑料袋", "收纳箱"]
             if shoeRejects.contains(where: { d.contains($0) }) {
                 return false
             }
-            return d.contains("鞋") || d.contains("靴") || d.contains("拖") || d.contains("shoe") || d.contains("slipper") || d.contains("sneaker")
+            return d.contains("鞋") || d.contains("靴") || d.contains("拖")
+        }
+
+        if target.contains("电脑") || target.contains("笔记本") {
+            return d.contains("电脑") || d.contains("笔记本") || d.contains("笔电")
+                || d.contains("macbook") || d.contains("laptop") || d.contains("computer")
+                || d.contains("显示器") || d.contains("屏幕") || d.contains("主机") || d.contains("平板")
+        }
+
+        if target.contains("凳") || target.contains("椅") {
+            return d.contains("椅") || d.contains("凳") || d.contains("座") || d.contains("chair") || d.contains("stool")
+        }
+
+        if target.contains("桌") || target.contains("茶几") {
+            return d.contains("桌") || d.contains("茶几") || d.contains("台面") || d.contains("table") || d.contains("desk")
         }
 
         if target.contains("开关") {
@@ -1408,8 +1434,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
         let w = x2 - x1
         let h = y2 - y1
         let area = w * h
-        // 严格过滤过小噪点或糊弄性的全屏假框
-        guard w >= 0.04, h >= 0.04, area >= 0.004, area <= 0.88 else {
+        // 放宽远处小物体下限（1500全图下 4~5 米远的一双鞋约 60×40px，area 仅 ~0.0025，此前 0.004 门槛直接误杀远鞋！）
+        guard w >= 0.02, h >= 0.02, area >= 0.0006, area <= 0.92 else {
             return nil
         }
         return (CGRect(x: x1, y: y1, width: w, height: h), label)
@@ -1771,9 +1797,9 @@ final class MLXFastVLMProvider: SceneQAProvider {
             var image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
             let ext = image.extent
 
-            // 竖屏归一化左上角坐标 → CoreImage 左下角坐标，并外扩 18%
-            let padX = normalizedRect.width * 0.18
-            let padY = normalizedRect.height * 0.18
+            // 竖屏归一化左上角坐标 → CoreImage 左下角坐标，仅微扩 8% 聚焦主体（避免把旁边快递袋/箱子裁进来导致验真误判！）
+            let padX = normalizedRect.width * 0.08
+            let padY = normalizedRect.height * 0.08
             let nx1 = max(0, normalizedRect.minX - padX)
             let ny1 = max(0, normalizedRect.minY - padY)
             let nx2 = min(1, normalizedRect.maxX + padX)
