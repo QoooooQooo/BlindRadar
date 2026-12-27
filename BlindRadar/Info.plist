@@ -32,6 +32,8 @@
 	<string>需要使用麦克风接收语音找物指令和场景提问。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>需要使用离线语音识别理解“我的杯子在哪里”等中文指令。</string>
+	<key>NSMotionUsageDescription</key>
+	<string>需要使用耳机运动传感实现 3D 空间音频头部追踪，帮助视障用户听声辨位找到物品。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
