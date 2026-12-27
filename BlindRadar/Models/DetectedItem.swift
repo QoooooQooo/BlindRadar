@@ -142,6 +142,44 @@ enum SearchResolutionPreset: String, CaseIterable, Identifiable {
     }
 }
 
+/// 场景环境分类（全景导览先判室内房间 / 建筑内部 / 室外户外，也可手动锁定）
+enum SceneEnvironmentMode: String, CaseIterable, Identifiable {
+    case auto = "auto"
+    case indoorRoom = "indoor_room"
+    case indoorBuilding = "indoor_building"
+    case outdoor = "outdoor"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .auto: return "🌐自动场景"
+        case .indoorRoom: return "🏠室内房间"
+        case .indoorBuilding: return "🏢建筑内部"
+        case .outdoor: return "🛣️室外户外"
+        }
+    }
+
+    var voiceTitle: String {
+        switch self {
+        case .auto: return "自动识别室内外场景"
+        case .indoorRoom: return "室内房间模式"
+        case .indoorBuilding: return "建筑内部导视模式"
+        case .outdoor: return "室外避障与招牌模式"
+        }
+    }
+}
+
+/// 物理隔离的两大视觉强模型理解模式 + 自由语音问答
+enum SceneInspectMode: Equatable {
+    /// 按钮 1【全景导览】：先判室内房间 / 建筑内部 / 室外户外，再按场景输出空间布局 / 导视门牌电梯 / 户外避障交通标识
+    case panoramicGuide(environment: SceneEnvironmentMode)
+    /// 按钮 2【精细识物/读文字】：用强模型(2B) + 1440px OCR 精细区分相似物（空调/电视遥控器、剃须刀、水杯材质）与读包装文字
+    case closeUpDetail
+    /// 自由语音提问
+    case voiceQuestion
+}
+
 /// 用户的固定语音系统指令分类
 enum VoiceIntent: Equatable {
     /// 【最高优先级】停 / 停止 / 取消 / 找到了 / 闭嘴

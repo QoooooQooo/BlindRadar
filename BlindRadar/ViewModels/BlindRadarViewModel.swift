@@ -28,10 +28,16 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var rollingFPS: Double = 0
     @Published var lastInputDimsText: String = ""
     @Published var liveAvailableMemoryMB: Int = 0
-    /// 纯 Vision Transformer 开放词表检测引擎（Google OWL-ViT v2 CoreML ANE）：零 YOLO、零自回归，与 Qwen3.5 共存随时切换！
+    /// 纯 Vision Transformer 开放词表检测引擎（Google OWL-ViT v2 CoreML ANE）：零 YOLO、零自回归，与 Qwen3-VL-2B 共存随时切换！
     @Published var isOWLv2Ready: Bool = false
     @Published var owlv2StatusText: String = "未安装 OWL-v2"
     @Published var useOWLv2FastDetector: Bool = true
+    /// 全景导览环境模式（默认自动区分 室内房间 / 建筑内部 / 室外户外，也可一键手动锁定）
+    @Published var preferredSceneEnvironment: SceneEnvironmentMode = .auto
+    /// 最近一次全景导览自动判定出的环境标签（如“室内房间”“建筑内部”“室外户外”）
+    @Published var detectedEnvironmentBadge: String? = nil
+    /// 强模型精判开关（仅在点击「全景导览」「精细识物/读字」或语音问细节时启用 Qwen3-VL-2B，绝不在高速寻物时偷偷切模型！）
+    @Published var useStrong2BForInspection: Bool = true
     @Published var isSceneChangeNarrationEnabled: Bool = false
     @Published var isSceneMappingEnabled: Bool = false
     @Published var isAnsweringScene: Bool = false
@@ -281,8 +287,13 @@ final class BlindRadarViewModel: ObservableObject {
             volumeController.start()
         }
 
-        // 默认优先加载 Qwen3.5-0.8B（1500px 极速寻物实测主力，也可随时在顶部一键切回 2B）
-        if case .cachedOnDisk = vlmState(for: .mlxQwen35_08B) {
+        // 最优端侧黄金搭档：OWL-v2(171MB ANE) 专职 4.5 FPS 室内+室外找物，Qwen3-VL-2B(1.66GB MLX) 常驻专职「全景导览」与「精细识物/读字」，
+        // 两者共存后 3GB 免费账号仍剩 >1.1GB 安全余量，彻底免去切模型等待！若磁盘无 2B 则自动回退 0.8B。
+        if useStrong2BForInspection && useOWLv2FastDetector,
+           case .cachedOnDisk = vlmState(for: .mlxQwen3VL2B) {
+            selectedQAModel = .mlxQwen3VL2B
+            downloadAndLoadVLM(.mlxQwen3VL2B)
+        } else if case .cachedOnDisk = vlmState(for: .mlxQwen35_08B) {
             selectedQAModel = .mlxQwen35_08B
             downloadAndLoadVLM(.mlxQwen35_08B)
         } else if case .cachedOnDisk = vlmState(for: .mlxQwen3VL2B) {
@@ -407,8 +418,30 @@ final class BlindRadarViewModel: ObservableObject {
         lastInferenceMs = 0
         radarEngine.playSwitchCue()
         assistantMessage = useOWLv2FastDetector
-            ? "🦉 已开启 OWL-v2 纯视觉 Transformer 寻物（CoreML ANE 零自回归，Qwen 保留用于读字/问答）"
+            ? "🦉 已开启 OWL-v2 纯视觉 Transformer 寻物（CoreML ANE 零自回归，Qwen 专职全景导览与精细识物）"
             : "🧠 已切回 \(selectedQAModel.shortTitle) 全图寻物（方便同机对比 FPS 与准度）"
+    }
+
+    func cycleSceneEnvironmentMode() {
+        let all = SceneEnvironmentMode.allCases
+        guard let idx = all.firstIndex(of: preferredSceneEnvironment) else { return }
+        preferredSceneEnvironment = all[(idx + 1) % all.count]
+        detectedEnvironmentBadge = (preferredSceneEnvironment == .auto) ? nil : preferredSceneEnvironment.shortTitle
+        radarEngine.playSwitchCue()
+        assistantMessage = "🧭 全景导览场景已切为：\(preferredSceneEnvironment.voiceTitle)"
+        speechEngine.speak(preferredSceneEnvironment.voiceTitle, interrupt: true)
+    }
+
+    func toggleStrong2BForInspection() {
+        useStrong2BForInspection.toggle()
+        radarEngine.playSwitchCue()
+        if useStrong2BForInspection {
+            assistantMessage = "💎 已开启 2B 强模型精判（仅点击全景导览 / 精细识物时启用，不影响高速寻物）"
+            speechEngine.speak("强模型精判已开。", interrupt: true)
+        } else {
+            assistantMessage = "⚡ 已关闭强模型精判，全景导览与精细识物跟随当前模型（\(selectedQAModel.shortTitle)）"
+            speechEngine.speak("已关闭强模型自动精判。", interrupt: true)
+        }
     }
 
     func selectOrLoadVLM(_ kind: SceneQAModelKind) {
@@ -1870,14 +1903,16 @@ final class BlindRadarViewModel: ObservableObject {
             if angleDeg < 35.0 { return }
         }
         lastSceneAnnouncedForward = fwd
-        // 换视角自动播报也接入 50ms 苹果原生高清 OCR，户外转身自动抓路牌/店名/门牌/电梯楼层！
+        // 换视角自动播报也接入 50ms 苹果原生高清 OCR，按室内房间 / 建筑内部 / 室外户外分级播报！
         let quickOCR = await ocrEngine.recognizeText(in: packet.pixelBuffer)
         await runVLMOnce(
-            question: "只报前方通行障碍（台阶/车辆/柱子/栏杆/行人/是否畅通）与关键标识牌文字（店名/路牌/门牌/电梯楼层），严禁描述路面或墙面材质。",
+            question: "全景导览当前前方环境。",
             searchTarget: nil,
             ocrLines: quickOCR,
             packet: packet,
-            isBackgroundLoop: true
+            isBackgroundLoop: true,
+            inspectMode: .panoramicGuide(environment: preferredSceneEnvironment),
+            forceStrongModel: false
         )
     }
 
@@ -1999,12 +2034,86 @@ final class BlindRadarViewModel: ObservableObject {
         speechEngine.speak("已停止。", interrupt: true)
     }
 
+    /// 按钮 1【全景导览】：物理独立通道——先判断室内房间 / 建筑内部 / 室外户外，再结合 1440px OCR + LiDAR + 2B强模型播报布局/导视/避障！
+    func runPanoramicGuide() {
+        stopLiveLoop()
+        guard ensureAnyVLMReadyOrPrompt() else { return }
+        guard let packet = latestPacket else {
+            speechEngine.speak("摄像头还没准备好。", interrupt: true)
+            return
+        }
+        radarEngine.playSwitchCue()
+        let envMode = preferredSceneEnvironment
+        assistantMessage = "🧭 全景导览中（\(envMode.shortTitle) · 1440px OCR + \(useStrong2BForInspection ? "2B强模型" : selectedQAModel.shortTitle)）..."
+        Task {
+            for _ in 0..<30 {
+                if !self.isAnsweringScene { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            let livePacket = self.latestPacket ?? packet
+            let detectedOCR = await self.ocrEngine.recognizeText(in: livePacket.pixelBuffer)
+            await self.runVLMOnce(
+                question: "按当前场景进行全景导览。",
+                searchTarget: nil,
+                ocrLines: detectedOCR,
+                packet: livePacket,
+                isBackgroundLoop: false,
+                inspectMode: .panoramicGuide(environment: envMode),
+                forceStrongModel: self.useStrong2BForInspection
+            )
+        }
+    }
+
+    /// 按钮 2【精细识物 / 读文字】：物理独立通道——固定 1440px OCR + 768px 强模型(2B)精细区分遥控器型号/剃须刀/水杯材质并读包装/药盒文字！
+    func runCloseUpDetailInspect(subject: String? = nil) {
+        stopLiveLoop()
+        mlxQA.releaseMemoryCache()
+
+        guard let packet = latestPacket else {
+            speechEngine.speak("摄像头还没准备好。", interrupt: true)
+            return
+        }
+        radarEngine.playSwitchCue()
+        let label = subject ?? "物品细节与文字"
+        assistantMessage = "🔍 精细识物中（\(label) · 1440px OCR + \(useStrong2BForInspection ? "2B强模型" : selectedQAModel.shortTitle)）..."
+        Task {
+            for _ in 0..<25 {
+                if !self.isAnsweringScene { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            self.mlxQA.releaseMemoryCache()
+            let livePacket = self.latestPacket ?? packet
+            let lines = await self.ocrEngine.recognizeText(in: livePacket.pixelBuffer)
+
+            if self.ensureAnyVLMReadyOrPrompt() {
+                let q = subject.map { "精准识别这个「\($0)」的具体品类/型号特征，并读出关键文字。" }
+                    ?? "精准识别画面中央物品的具体细分品类与外观特征（如空调遥控器/电视遥控器/电动剃须刀/保温杯/塑料杯），若有包装或标签文字请一并念出。"
+                await self.runVLMOnce(
+                    question: q,
+                    searchTarget: nil,
+                    ocrLines: lines,
+                    packet: livePacket,
+                    isBackgroundLoop: false,
+                    inspectMode: .closeUpDetail,
+                    forceStrongModel: self.useStrong2BForInspection
+                )
+            } else if !lines.isEmpty {
+                let combined = lines.prefix(10).joined(separator: "，")
+                self.assistantMessage = "📖 \(combined)"
+                self.speechEngine.speak("写着：\(combined)", interrupt: true)
+            } else {
+                self.assistantMessage = "未检测到清晰文字，且本地视觉模型尚未加载。"
+                self.speechEngine.speak("没看清字，请先等待模型就绪。", interrupt: true)
+            }
+        }
+    }
+
     func describeCurrentScene() {
-        handleIntent(.lookAt(question: "优先报前方有没有障碍（台阶、车辆、柱子、行人或是否畅通），再提取关键文字标识（店名、路牌、门牌、电梯楼层、车牌），不要描述路面或墙面材质。"))
+        runPanoramicGuide()
     }
 
     func readVisibleText() {
-        handleIntent(.readContent(subject: nil))
+        runCloseUpDetailInspect(subject: nil)
     }
 
     // MARK: - 绑定与硬件安全护盾
@@ -2388,48 +2497,7 @@ final class BlindRadarViewModel: ObservableObject {
             }
 
         case .readContent(let subject):
-            stopLiveLoop()
-            mlxQA.releaseMemoryCache()
-
-            guard let packet = latestPacket else {
-                speechEngine.speak("摄像头还没准备好。", interrupt: true)
-                return
-            }
-            let label = subject ?? "文字"
-            assistantMessage = "📖 正在高清识别\(label)..."
-            Task {
-                for _ in 0..<25 {
-                    if !self.isAnsweringScene { break }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
-                }
-                self.mlxQA.releaseMemoryCache()
-                let lines = await self.ocrEngine.recognizeText(in: packet.pixelBuffer)
-
-                if subject == nil && !lines.isEmpty {
-                    let combined = lines.prefix(8).joined(separator: "，")
-                    self.assistantMessage = "📖 \(combined)"
-                    self.speechEngine.speak("写着：\(combined)", interrupt: true)
-                    return
-                }
-
-                if self.ensureAnyVLMReadyOrPrompt() {
-                    let q = subject.map { "读出这个\($0)的关键品名和核心信息。" } ?? "读出画面中的主要文字。"
-                    await self.runVLMOnce(
-                        question: q,
-                        searchTarget: nil,
-                        ocrLines: lines,
-                        packet: packet,
-                        isBackgroundLoop: false
-                    )
-                } else if !lines.isEmpty {
-                    let combined = lines.prefix(8).joined(separator: "，")
-                    self.assistantMessage = "📖 \(combined)"
-                    self.speechEngine.speak("写着：\(combined)", interrupt: true)
-                } else {
-                    self.assistantMessage = "未检测到清晰文字，请靠近拿稳再试。"
-                    self.speechEngine.speak("没看清字，请靠近拿稳。", interrupt: true)
-                }
-            }
+            runCloseUpDetailInspect(subject: subject)
 
         case .findObject(let targetName):
             guard (useOWLv2FastDetector && isOWLv2Ready && owlv2Detector.supports(target: targetName)) || ensureAnyVLMReadyOrPrompt() else { return }
@@ -2603,6 +2671,15 @@ final class BlindRadarViewModel: ObservableObject {
             }
 
         case .lookAt(let question):
+            let qNorm = question.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ["全景导览", "看前面", "看前方", "前面有什么", "前方有什么", "周围有什么", "看看周围"].contains(where: { qNorm.contains($0) }) {
+                runPanoramicGuide()
+                return
+            }
+            if ["精细识物", "精细识别", "仔细看", "详细看", "是什么遥控器", "什么遥控器", "是什么杯子", "什么杯子"].contains(where: { qNorm.contains($0) }) {
+                runCloseUpDetailInspect(subject: qNorm)
+                return
+            }
             stopLiveLoop()
             guard ensureAnyVLMReadyOrPrompt() else { return }
             Task {
@@ -2614,15 +2691,16 @@ final class BlindRadarViewModel: ObservableObject {
                     self.speechEngine.speak("摄像头还没准备好。", interrupt: true)
                     return
                 }
-                // 关键修复：所有户外/室内看图提问（如“这什么餐厅”“这是什么”“看前面”）自动先跑 ~50ms 苹果原生高清 OCR，
-                // 直接提取招牌/店名/路牌/门牌/电梯楼层/车牌文字喂给大模型，彻底杜绝看不清字就瞎聊路面材质！
+                // 关键修复：所有户外/室内看图提问自动先跑 ~50ms 苹果原生 1440px OCR，并按需启用 2B 强模型！
                 let detectedOCR = await self.ocrEngine.recognizeText(in: packet.pixelBuffer)
                 await self.runVLMOnce(
                     question: question,
                     searchTarget: nil,
                     ocrLines: detectedOCR,
                     packet: packet,
-                    isBackgroundLoop: false
+                    isBackgroundLoop: false,
+                    inspectMode: .voiceQuestion,
+                    forceStrongModel: self.useStrong2BForInspection
                 )
             }
         }
@@ -2630,8 +2708,10 @@ final class BlindRadarViewModel: ObservableObject {
 
     private func ensureAnyVLMReadyOrPrompt() -> Bool {
         if hasAnyModelReady { return true }
-        // 优先加载已缓存的 0.8B，其次 2B
-        if let anyCached = [SceneQAModelKind.mlxQwen35_08B, .mlxQwen3VL2B, .mlxFastVLM05B, .mlxQwen25VL3B].first(where: {
+        let order: [SceneQAModelKind] = (useStrong2BForInspection && useOWLv2FastDetector)
+            ? [.mlxQwen3VL2B, .mlxQwen35_08B, .mlxFastVLM05B, .mlxQwen25VL3B]
+            : [.mlxQwen35_08B, .mlxQwen3VL2B, .mlxFastVLM05B, .mlxQwen25VL3B]
+        if let anyCached = order.first(where: {
             if case .cachedOnDisk = vlmState(for: $0) { return true }
             return false
         }) {
@@ -2651,14 +2731,35 @@ final class BlindRadarViewModel: ObservableObject {
         searchTarget: String?,
         ocrLines: [String],
         packet: CameraFramePacket,
-        isBackgroundLoop: Bool
+        isBackgroundLoop: Bool,
+        inspectMode: SceneInspectMode = .voiceQuestion,
+        forceStrongModel: Bool = false
     ) async {
         guard !isAnsweringScene else { return }
         isAnsweringScene = true
         defer { isAnsweringScene = false }
 
+        var chosenStrongKind: SceneQAModelKind? = nil
+        if forceStrongModel && !isBackgroundLoop && mlxQA.hasPreloadedOnDisk(.mlxQwen3VL2B) {
+            if !mlxQA.isLoaded(.mlxQwen3VL2B) {
+                assistantMessage = "💎 正在切换 Qwen3-VL-2B 强模型精判..."
+            }
+            if await mlxQA.ensureModelLoaded(.mlxQwen3VL2B) {
+                chosenStrongKind = .mlxQwen3VL2B
+                selectedQAModel = .mlxQwen3VL2B
+                mlxQA.selectedModel = .mlxQwen3VL2B
+            }
+        }
+
         if !isBackgroundLoop {
-            assistantMessage = "🧠 正在精准识别..."
+            switch inspectMode {
+            case .panoramicGuide(let env):
+                assistantMessage = "🧭 全景导览（\(env.shortTitle) · \((chosenStrongKind ?? selectedQAModel).shortTitle)）识别中..."
+            case .closeUpDetail:
+                assistantMessage = "🔍 精细识物（\((chosenStrongKind ?? selectedQAModel).shortTitle)）识别中..."
+            case .voiceQuestion:
+                assistantMessage = "🧠 正在精准识别..."
+            }
         }
 
         let context = SceneQAContext(
@@ -2667,43 +2768,82 @@ final class BlindRadarViewModel: ObservableObject {
             currentFrame: packet.pixelBuffer,
             zoneDepth: zoneDepth,
             ocrLines: ocrLines,
-            scanTier: scanTier
+            scanTier: scanTier,
+            inspectMode: inspectMode
         )
 
         var firstClause = true
-        let provider: SceneQAProvider = (cloudQA.isAvailable && !hasAnyModelReady) ? cloudQA : mlxQA
-        let answer = await provider.answer(
-            context: context,
-            onStreamText: { [weak self] partial in
-                self?.assistantMessage = partial
-            },
-            onSentenceReady: { [weak self] clause in
-                guard let self = self, !self.isListening else { return }
-                if isBackgroundLoop && !self.isSceneChangeNarrationEnabled && self.activeSearchTarget == nil { return }
-                let norm = Self.normalizeText(clause)
-                if isBackgroundLoop,
-                   norm == self.lastSpokenContentNorm,
-                   Date().timeIntervalSince(self.lastSpokenContentTime) < 6.0 {
-                    return
-                }
-                self.lastSpokenContentNorm = norm
-                self.lastSpokenContentTime = Date()
-                self.speechEngine.speak(clause, interrupt: firstClause)
-                firstClause = false
+        let handleClause: (String) -> Void = { [weak self] rawClause in
+            guard let self = self, !self.isListening else { return }
+            if isBackgroundLoop && !self.isSceneChangeNarrationEnabled && self.activeSearchTarget == nil { return }
+            if rawClause.contains("[室内房间]") { self.detectedEnvironmentBadge = "室内房间" }
+            else if rawClause.contains("[建筑内部]") { self.detectedEnvironmentBadge = "建筑内部" }
+            else if rawClause.contains("[室外户外]") { self.detectedEnvironmentBadge = "室外户外" }
+
+            let spoken = rawClause
+                .replacingOccurrences(of: "[", with: "")
+                .replacingOccurrences(of: "]", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let norm = Self.normalizeText(spoken)
+            guard !norm.isEmpty else { return }
+            if isBackgroundLoop,
+               norm == self.lastSpokenContentNorm,
+               Date().timeIntervalSince(self.lastSpokenContentTime) < 6.0 {
+                return
             }
-        )
+            self.lastSpokenContentNorm = norm
+            self.lastSpokenContentTime = Date()
+            self.speechEngine.speak(spoken, interrupt: firstClause)
+            firstClause = false
+        }
+
+        let answer: String
+        if let strongKind = chosenStrongKind {
+            answer = await mlxQA.answerWithModel(
+                strongKind,
+                context: context,
+                onStreamText: { [weak self] partial in
+                    self?.assistantMessage = partial
+                },
+                onSentenceReady: handleClause
+            )
+        } else {
+            let provider: SceneQAProvider = (cloudQA.isAvailable && !hasAnyModelReady) ? cloudQA : mlxQA
+            answer = await provider.answer(
+                context: context,
+                onStreamText: { [weak self] partial in
+                    self?.assistantMessage = partial
+                },
+                onSentenceReady: handleClause
+            )
+        }
 
         assistantMessage = answer
         // 把单次识图/问答的摘要同步记到 2 分钟时空缓存，并写入 DebugLogs 以便随时拉取户外实测数据与截帧复盘！
         let cleanForMem = answer.replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
+        if cleanForMem.contains("[室内房间]") { detectedEnvironmentBadge = "室内房间" }
+        else if cleanForMem.contains("[建筑内部]") { detectedEnvironmentBadge = "建筑内部" }
+        else if cleanForMem.contains("[室外户外]") { detectedEnvironmentBadge = "室外户外" }
         spatialMemory.attachSummaryToLatestKeyframe(cleanForMem)
+
+        let modeTag: String = {
+            switch inspectMode {
+            case .panoramicGuide(let env): return "panoramic_\(env.rawValue)"
+            case .closeUpDetail: return "closeup_detail"
+            case .voiceQuestion: return "voice_qa"
+            }
+        }()
+
         if !isBackgroundLoop || !ocrLines.isEmpty {
             let qaImg = ScanDebugLogger.shared.saveAnnotatedSnapshot(
                 pixelBuffer: packet.pixelBuffer,
                 boxes: [],
-                tag: isBackgroundLoop ? "scene_auto" : "scene_qa"
+                tag: isBackgroundLoop ? "scene_auto" : modeTag
             )
             ScanDebugLogger.shared.logEvent(type: "scene_qa_result", details: [
+                "mode": modeTag,
+                "detectedEnv": detectedEnvironmentBadge ?? preferredSceneEnvironment.rawValue,
+                "modelUsed": (chosenStrongKind ?? mlxQA.activeInferenceModel ?? selectedQAModel).shortTitle,
                 "question": question,
                 "ocrLines": Array(ocrLines.prefix(15)),
                 "answer": cleanForMem,
@@ -2717,9 +2857,12 @@ final class BlindRadarViewModel: ObservableObject {
         syncMemoryHUD()
 
         if firstClause && !isListening {
-            let cleanBody = answer.replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
+            let cleanBody = cleanForMem
+                .replacingOccurrences(of: "[", with: "")
+                .replacingOccurrences(of: "]", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             let norm = Self.normalizeText(cleanBody)
-            if !isBackgroundLoop || norm != lastSpokenContentNorm || Date().timeIntervalSince(lastSpokenContentTime) >= 6.0 {
+            if !norm.isEmpty && (!isBackgroundLoop || norm != lastSpokenContentNorm || Date().timeIntervalSince(lastSpokenContentTime) >= 6.0) {
                 lastSpokenContentNorm = norm
                 lastSpokenContentTime = Date()
                 speechEngine.speak(cleanBody, interrupt: true)

@@ -620,6 +620,32 @@ struct ContentView: View {
                 .accessibilityLabel(vm.useOWLv2FastDetector ? "当前使用 OWL-v2 纯视觉极速寻物，轻点切回 Qwen 对比" : "轻点开启 OWL-v2 纯视觉极速寻物")
 
                 Button {
+                    vm.cycleSceneEnvironmentMode()
+                } label: {
+                    Text(vm.preferredSceneEnvironment.shortTitle)
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.indigo.opacity(0.92))
+                        .cornerRadius(8)
+                }
+                .accessibilityLabel("切换全景导览环境模式，当前\(vm.preferredSceneEnvironment.voiceTitle)")
+
+                Button {
+                    vm.toggleStrong2BForInspection()
+                } label: {
+                    Text(vm.useStrong2BForInspection ? "💎2B精判·开" : "💎2B精判·关")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(vm.useStrong2BForInspection ? .black : .white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(vm.useStrong2BForInspection ? Color.cyan : Color.gray.opacity(0.75))
+                        .cornerRadius(8)
+                }
+                .accessibilityLabel(vm.useStrong2BForInspection ? "全景导览与精细识物已开启2B强模型" : "已关闭自动切2B强模型")
+
+                Button {
                     vm.cycleSearchResPreset()
                 } label: {
                     HStack(spacing: 3) {
@@ -908,44 +934,85 @@ struct ContentView: View {
             .background(Color.black.opacity(0.78))
             .cornerRadius(11)
 
-            // 视障居家高频一键测试条（紧凑小胶囊）
+            // 物理隔离的两大强模型独立功能按钮：左=全景导览（室内房间/建筑导视/室外避障），右=精细识物/读文字（遥控器/剃须刀/水杯/药盒）
+            HStack(spacing: 6) {
+                Button {
+                    vm.runPanoramicGuide()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "safari.fill")
+                            .font(.system(size: 13, weight: .bold))
+                        Text(vm.detectedEnvironmentBadge != nil ? "全景导览(\(vm.detectedEnvironmentBadge!))" : "🧭 全景导览")
+                            .font(.system(size: 12, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(Color.purple.opacity(0.92))
+                    .cornerRadius(10)
+                }
+                .accessibilityLabel("全景导览")
+                .accessibilityHint("先判断室内房间、建筑内部或室外户外，再播报空间布局、门牌电梯或户外避障与招牌")
+
+                Button {
+                    vm.runCloseUpDetailInspect()
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkle.magnifyingglass")
+                            .font(.system(size: 13, weight: .bold))
+                        Text("🔍 精细识物 / 读字")
+                            .font(.system(size: 12, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(Color.teal.opacity(0.92))
+                    .cornerRadius(10)
+                }
+                .accessibilityLabel("精细识物与读文字")
+                .accessibilityHint("调用强模型精准区分遥控器、剃须刀、水杯细节，并高清读取包装和药盒文字")
+            }
+
+            // 视障居家与户外高频一键寻物条（OWL-v2 4.5 FPS 高速找物）
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
-                    quickChip(title: "看前面", icon: "eye.fill", color: .purple) {
-                        vm.describeCurrentScene()
-                    }
-                    quickChip(title: "读包装", icon: "doc.text.viewfinder", color: .teal) {
-                        vm.readVisibleText()
-                    }
-                    quickChip(title: "刚有剪刀?", icon: "clock.arrow.circlepath", color: .brown) {
-                        vm.recallMemory(targetChinese: "剪刀")
-                    }
-                    quickChip(title: "找开关", icon: "lightswitch.on", color: .yellow) {
-                        vm.startSearch(targetChinese: "灯开关")
-                    }
                     quickChip(title: "找鞋子", icon: "shoeprints.fill", color: .orange) {
                         vm.startSearch(targetChinese: "鞋子")
-                    }
-                    quickChip(title: "找插座", icon: "poweroutlet.type.b.fill", color: .indigo) {
-                        vm.startSearch(targetChinese: "插座")
-                    }
-                    quickChip(title: "找水杯", icon: "cup.and.saucer.fill", color: .green) {
-                        vm.startSearch(targetChinese: "水杯")
-                    }
-                    quickChip(title: "找垃圾桶", icon: "trash.fill", color: .orange) {
-                        vm.startSearch(targetChinese: "垃圾桶")
-                    }
-                    quickChip(title: "找水壶", icon: "drop.fill", color: .cyan) {
-                        vm.startSearch(targetChinese: "水壶")
                     }
                     quickChip(title: "找遥控器", icon: "av.remote.fill", color: .pink) {
                         vm.startSearch(targetChinese: "遥控器")
                     }
-                    quickChip(title: "找水龙头", icon: "spigot.fill", color: .blue) {
-                        vm.startSearch(targetChinese: "水龙头")
+                    quickChip(title: "找剃须刀", icon: "wand.and.rays", color: .cyan) {
+                        vm.startSearch(targetChinese: "剃须刀")
+                    }
+                    quickChip(title: "找水杯", icon: "cup.and.saucer.fill", color: .green) {
+                        vm.startSearch(targetChinese: "水杯")
+                    }
+                    quickChip(title: "找开关", icon: "lightswitch.on", color: .yellow) {
+                        vm.startSearch(targetChinese: "灯开关")
+                    }
+                    quickChip(title: "找插座", icon: "poweroutlet.type.b.fill", color: .indigo) {
+                        vm.startSearch(targetChinese: "插座")
+                    }
+                    quickChip(title: "找垃圾桶", icon: "trash.fill", color: .orange) {
+                        vm.startSearch(targetChinese: "垃圾桶")
+                    }
+                    quickChip(title: "找红绿灯", icon: "trafficlight", color: .red) {
+                        vm.startSearch(targetChinese: "红绿灯")
+                    }
+                    quickChip(title: "找斑马线", icon: "road.lanes", color: .blue) {
+                        vm.startSearch(targetChinese: "斑马线")
+                    }
+                    quickChip(title: "找电梯", icon: "arrow.up.arrow.down.square.fill", color: .mint) {
+                        vm.startSearch(targetChinese: "电梯")
                     }
                     quickChip(title: "找冰箱", icon: "refrigerator.fill", color: .mint) {
                         vm.startSearch(targetChinese: "冰箱")
+                    }
+                    quickChip(title: "刚有剪刀?", icon: "clock.arrow.circlepath", color: .brown) {
+                        vm.recallMemory(targetChinese: "剪刀")
                     }
                 }
             }
@@ -1035,34 +1102,34 @@ struct ContentView: View {
 
             HStack(spacing: 10) {
                 Button {
-                    vm.describeCurrentScene()
+                    vm.runPanoramicGuide()
                 } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: "eye.fill").font(.system(size: 20, weight: .bold))
-                        Text("看前面").font(.system(size: 14, weight: .bold))
+                        Image(systemName: "safari.fill").font(.system(size: 20, weight: .bold))
+                        Text("全景导览").font(.system(size: 14, weight: .bold))
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity, minHeight: 62)
                     .background(Color.purple.opacity(0.92))
                     .cornerRadius(14)
                 }
-                .accessibilityLabel("看前面")
-                .accessibilityHint("拍一帧简短播报正前方物体与距离")
+                .accessibilityLabel("全景导览")
+                .accessibilityHint("自动识别室内房间、建筑内部或室外户外，播报空间布局、门牌电梯或户外避障与招牌")
 
                 Button {
-                    vm.readVisibleText()
+                    vm.runCloseUpDetailInspect()
                 } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: "doc.text.viewfinder").font(.system(size: 20, weight: .bold))
-                        Text("读文字").font(.system(size: 14, weight: .bold))
+                        Image(systemName: "sparkle.magnifyingglass").font(.system(size: 20, weight: .bold))
+                        Text("精细识物/读字").font(.system(size: 14, weight: .bold))
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity, minHeight: 62)
                     .background(Color.teal.opacity(0.92))
                     .cornerRadius(14)
                 }
-                .accessibilityLabel("读文字")
-                .accessibilityHint("离线高清识别药盒、包装或快递单上的文字")
+                .accessibilityLabel("精细识物与读文字")
+                .accessibilityHint("用强模型精细区分空调电视遥控器、剃须刀、水杯，并高清读取药盒包装文字")
             }
 
             HStack(spacing: 10) {

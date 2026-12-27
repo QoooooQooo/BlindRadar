@@ -130,6 +130,49 @@ final class MLXFastVLMProvider: SceneQAProvider {
         #endif
     }
 
+    /// 检查某模型是否已完整预载在本地磁盘上（无需联网即可秒级加载进内存）
+    func hasPreloadedOnDisk(_ kind: SceneQAModelKind) -> Bool {
+        localPreloadedDirectory(for: kind) != nil
+    }
+
+    /// 供「全景导览」与「精细识物/读文字」按需确保强模型（如 Qwen3-VL-2B）已就绪；
+    /// 不会在持续寻物时偷偷切换，仅在用户主动点击精细功能且开启强模型时才平滑加载！
+    func ensureModelLoaded(_ kind: SceneQAModelKind) async -> Bool {
+        #if canImport(MLXVLM) && canImport(MLXLMCommon)
+        if loadedContainers[kind] != nil {
+            return true
+        }
+        guard let preloadedDir = localPreloadedDirectory(for: kind) else {
+            return false
+        }
+        // 3GB 免费账号下若余量不足 2.3GB，先卸载 0.8B 腾出空间再加载 2B（OWL-v2 CoreML 不受影响，仍保持 4.5 FPS！）
+        let availMB = availableMemoryMB
+        if availMB < 2300 {
+            for existing in Array(loadedContainers.keys) where existing != kind {
+                loadedContainers.removeValue(forKey: existing)
+            }
+            MLX.Memory.clearCache()
+            refreshDiskCacheStates()
+        }
+        setState(.loadingIntoMemory, for: kind)
+        do {
+            let config = ModelConfiguration(directory: preloadedDir)
+            let container = try await VLMModelFactory.shared.loadContainer(configuration: config)
+            loadedContainers[kind] = container
+            MLX.Memory.clearCache()
+            setState(.ready, for: kind)
+            print("[BlindRadar] READY strong-on-demand model=\(kind.rawValue)")
+            return true
+        } catch {
+            print("[BlindRadar] FAILED ensureModelLoaded \(kind.rawValue): \(error)")
+            refreshDiskCacheStates()
+            return false
+        }
+        #else
+        return false
+        #endif
+    }
+
     /// 严格优先尊重用户当前选中的活跃模型（切到 0.8B 就 100% 跑 0.8B，绝不被已缓存的 2B 静默抢走！）
     var activeInferenceModel: SceneQAModelKind? {
         if isLoaded(selectedModel) { return selectedModel }
@@ -1554,46 +1597,107 @@ final class MLXFastVLMProvider: SceneQAProvider {
         }
         let actualKind = (loadedContainers[kind] != nil) ? kind : (loadedContainers[selectedModel] != nil ? selectedModel : loadedContainers.keys.first!)
 
-        let resizeSide = context.scanTier.imageLongSide
+        let resizeSide: CGFloat
+        switch context.inspectMode {
+        case .panoramicGuide, .closeUpDetail:
+            // 全景导览与精细识物固定使用高清晰度（内存充裕用 768px，偏紧保命降 576px），保证看清遥控器液晶屏、刀头、门牌和路牌！
+            resizeSide = availableMemoryMB >= 650 ? max(context.scanTier.imageLongSide, 768) : 576
+        case .voiceQuestion:
+            resizeSide = context.scanTier.imageLongSide
+        }
+
         let lidarHint = context.zoneDepth.promptSummary
-        let ocrHint = context.ocrLines.isEmpty ? "" : "（高清OCR文字：\(context.ocrLines.prefix(12).joined(separator: " / "))）"
+        let ocrHint = context.ocrLines.isEmpty ? "" : "（1440px高清OCR文字：\(context.ocrLines.prefix(14).joined(separator: " / "))）"
+        let openSpaceHint: String = {
+            let vals = [context.zoneDepth.leftMeters, context.zoneDepth.centerMeters, context.zoneDepth.rightMeters].compactMap { $0 }
+            if vals.isEmpty { return "（LiDAR参考：前方超过5米空旷或远景）" }
+            if let maxD = vals.max(), maxD >= 4.2 { return "（LiDAR参考：偏开阔中远景，最大\(String(format: "%.1f", maxD))米）" }
+            if let minD = vals.min(), minD <= 1.2 { return "（LiDAR参考：近距环境，最近\(String(format: "%.1f", minD))米）" }
+            return ""
+        }()
 
         let q = context.question
         let isSocketQuery = q.contains("插座") || q.contains("插口") || q.contains("插孔") || q.contains("插头")
             || (context.searchTarget?.contains("插座") == true)
-        let isSignageQuery = q.contains("餐厅") || q.contains("店") || q.contains("招牌") || q.contains("牌")
-            || q.contains("门牌") || q.contains("路牌") || q.contains("车牌") || q.contains("牌照")
-            || q.contains("电梯") || q.contains("楼层") || q.contains("几楼") || q.contains("几层")
-            || q.contains("出口") || q.contains("入口") || q.contains("站")
         let isSafetyCritical = q.contains("药") || q.contains("保质期") || q.contains("剂量") || q.contains("过马路") || q.contains("红绿灯")
 
         let prompt: String
         let maxTokens: Int
+        let temperature: Float
+
         if let target = context.searchTarget, !target.isEmpty {
             maxTokens = 32
+            temperature = 0.25
             if isSocketQuery {
                 prompt = "盲人极简指令（15字内，禁废话）：只报「\(target)」方位距离、两孔或三孔、是否空着。\(lidarHint)"
             } else {
                 prompt = "盲人极简指令（12字内，禁废话、禁重复）：只报「\(target)」方位（前方/向左/向右/脚下）和距离。\(lidarHint)"
             }
-        } else if !ocrHint.isEmpty && isSignageQuery {
-            maxTokens = 65
-            prompt = "盲人标识读取助手（30字内，禁废话、禁描述路面或墙面材质）。结合\(ocrHint)直接报出招牌店名、路牌、门牌、电梯楼层或车牌等关键标识，看不清直说。\(lidarHint) 问题：\(q)"
-        } else if !ocrHint.isEmpty {
-            maxTokens = 72
-            prompt = "盲人出行与标识助手（35字内，禁废话、严禁描述路面/地板/墙面材质）。先提取关键信息：1.前方有无障碍（台阶/车辆/柱子/栏杆/行人/门）及距离；2.结合\(ocrHint)念出招牌/店名/门牌/路牌/电梯楼层/品名。\(lidarHint) 问题：\(q)"
-        } else if isSignageQuery {
-            maxTokens = 55
-            prompt = "盲人标识读取助手（25字内，禁废话、严禁描述路面或建筑材质）。直接说出画面里的店名、招牌、路牌、门牌、电梯楼层或车牌；没有清晰文字请直说没看到标识，不要瞎编。\(lidarHint) 问题：\(q)"
-        } else if isSocketQuery {
-            maxTokens = 45
-            prompt = "盲人极简指令（25字内，禁废话）：只报插座方位距离、几孔及是否已插。\(lidarHint)问题：\(q)"
-        } else if isSafetyCritical {
-            maxTokens = 55
-            prompt = "盲人安全视觉助手（30字内，禁废话、禁描述无关材质），看不清请直说。\(lidarHint)问题：\(q)"
         } else {
-            maxTokens = 50
-            prompt = "盲人出行避障助手（28字内，禁废话、严禁描述路面/地板/墙面材质与装饰）。只报：1.前方有没有障碍（台阶/坡道/车辆/柱子/栏杆/行人/门/畅通）及方位距离；2.关键目标或标识牌。\(lidarHint) 问题：\(q)"
+            switch context.inspectMode {
+            case .panoramicGuide(let env):
+                maxTokens = 92
+                temperature = 0.25
+                switch env {
+                case .auto:
+                    prompt = """
+                    你是盲人全景导览助手（严禁描述路面材质、地板材质、墙面材质或无关风景，切勿把墙面反光误认成玻璃）。
+                    第1行必须先判断当前环境，只输出一个标签：[室内房间] 或 [建筑内部] 或 [室外户外]。
+                    第2行严格按该环境规则用一句简短中文（45字内，不重复）播报：
+                    - 若为[室内房间]：先报整体房间布局与左中右主要家具及通道是否畅通，再报门窗方向和关键物品方位。
+                    - 若为[建筑内部]：优先结合OCR念出门牌号、房号、电梯标识、楼层数字或导视出口牌，再报前方通道障碍与距离。
+                    - 若为[室外户外]：优先报前方路障、台阶、遮挡物、斑马线、红绿灯状态、汽车/电动车/行人方位距离，再结合OCR报出门脸商铺/餐厅名、路牌、电话或广告牌。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
+                    """
+                case .indoorRoom:
+                    prompt = """
+                    [室内房间]盲人空间导览（45字内，禁废话、严禁描述地板或墙面材质）。
+                    先说当前房间整体布局与左中右主要家具、前方通道是否畅通，再说门/出口方向和桌面/地面关键物品方位。
+                    \(lidarHint)\(ocrHint)
+                    """
+                case .indoorBuilding:
+                    prompt = """
+                    [建筑内部]盲人导视导航（45字内，禁废话、严禁描述墙面地面材质，切勿把反光误认成玻璃）。
+                    优先结合OCR念出门牌号、房号、电梯标识、楼层、安全出口/卫生间等文字导视，再报前方走廊/大厅通道障碍、门、柱子、台阶与距离。
+                    \(lidarHint)\(ocrHint)
+                    """
+                case .outdoor:
+                    prompt = """
+                    [室外户外]盲人出行避障与标识播报（45字内，禁废话、严禁描述路面材质、天空或建筑外观，切勿把反光误认成玻璃）。
+                    1. 优先报安全避障：前方有无路障、台阶、遮挡物、斑马线、红绿灯、汽车、电动车、行人及距离；
+                    2. 结合OCR提取关键标识：商铺/餐厅门脸名称、路牌、门牌、广告牌或电话。
+                    \(lidarHint)\(ocrHint)
+                    """
+                }
+
+            case .closeUpDetail:
+                maxTokens = 96
+                temperature = 0.20
+                prompt = """
+                你是盲人近距离精细识物与读字助手（50字内，禁废话、禁描述背景桌子或墙面）。
+                只聚焦画面中央/手持物品，结合OCR精准回答：
+                1. 明确说出具体细分品类与关键外观特征（例如：带液晶温度屏的空调遥控器 vs 带数字键的电视遥控器 vs 带刀头的电动剃须刀；大号保温杯 vs 透明塑料杯 vs 玻璃杯）；
+                2. 若画面有包装/药盒/标签/门牌文字，准确念出品名、规格、用法用量、保质期或号码；看不清直说不编造。
+                \(ocrHint)
+                用户问题：\(q)
+                """
+
+            case .voiceQuestion:
+                temperature = 0.30
+                if !ocrHint.isEmpty {
+                    maxTokens = 75
+                    prompt = "盲人出行与标识助手（40字内，禁废话、严禁描述路面或墙面材质）。结合\(ocrHint)直接回答用户问题，优先提取店名/招牌/门牌/电梯楼层/品名或前方障碍距离，看不清直说。\(lidarHint) 问题：\(q)"
+                } else if isSocketQuery {
+                    maxTokens = 48
+                    prompt = "盲人极简指令（25字内，禁废话）：只报插座方位距离、几孔及是否已插。\(lidarHint) 问题：\(q)"
+                } else if isSafetyCritical {
+                    maxTokens = 60
+                    prompt = "盲人安全视觉助手（35字内，禁废话、禁描述无关材质），看不清请直说。\(lidarHint) 问题：\(q)"
+                } else {
+                    maxTokens = 60
+                    prompt = "盲人视觉助手（35字内，禁废话、严禁描述路面/地板/墙面材质）。直接针对问题回答具体物品品类、文字标识或前方障碍与距离，绝不敷衍。\(lidarHint) 问题：\(q)"
+                }
+            }
         }
 
         defer {
@@ -1626,7 +1730,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 // 不开启 mlx-swift-lm 2.31.3 有二维张量崩溃 Bug 的内置 PenaltyProcessor，用流式复读熔断器护航
                 let params = GenerateParameters(
                     maxTokens: maxTokens,
-                    temperature: 0.40,
+                    temperature: temperature,
                     topP: 0.85
                 )
 
@@ -1636,6 +1740,12 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 var ttftMs: Int? = nil
                 let delimiters = CharacterSet(charactersIn: "。！？，；\n.!?")
                 let sentenceEnders = CharacterSet(charactersIn: "。！？\n!?")
+                let earlyStopCharLimit: Int = {
+                    switch context.inspectMode {
+                    case .panoramicGuide, .closeUpDetail: return 76
+                    case .voiceQuestion: return 46
+                    }
+                }()
 
                 let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: ctx)
                 for try await generation in stream {
@@ -1670,7 +1780,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
                             spokenClauses.append(norm)
                             DispatchQueue.main.async { onSentenceReady?(spokenClause) }
                         }
-                        if fullText.count >= 38 && chunk.rangeOfCharacter(from: sentenceEnders) != nil {
+                        if fullText.count >= earlyStopCharLimit && chunk.rangeOfCharacter(from: sentenceEnders) != nil {
                             break
                         }
                     }
