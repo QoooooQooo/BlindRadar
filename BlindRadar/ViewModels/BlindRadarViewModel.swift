@@ -2052,8 +2052,8 @@ final class BlindRadarViewModel: ObservableObject {
             let lines = await self.ocrEngine.recognizeText(in: livePacket.pixelBuffer)
 
             if self.ensureAnyVLMReadyOrPrompt() {
-                let q = subject.map { "用一句简洁口语说明这个「\($0)」的具体品牌、品类和关键信息。" }
-                    ?? "这是什么具体物品？若是食品药品包装请直接念品牌品名和关键净含量；若是遥控器或日用品只需说品牌品类与关键外观，不要提无标签。"
+                let q = subject.map { "只根据画面实事求是说明这个「\($0)」的具体品类、构造特征或核心文字。" }
+                    ?? "眼前画面中央具体是什么物体或文字告示？若是牌子、疏散图或包装请直接读出标题品名与关键内容；若是实物请直接说出具体品类、品牌与关键特征。"
                 await self.runVLMOnce(
                     question: q,
                     searchTarget: nil,

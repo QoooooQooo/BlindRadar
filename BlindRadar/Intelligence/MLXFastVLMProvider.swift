@@ -1599,8 +1599,16 @@ final class MLXFastVLMProvider: SceneQAProvider {
 
         let resizeSide: CGFloat
         switch context.inspectMode {
-        case .panoramicGuide, .closeUpDetail:
-            // 全景导览与精细识物固定使用高清晰度（内存充裕用 768px，偏紧保命降 576px），保证看清遥控器液晶屏、刀头、门牌和路牌！
+        case .closeUpDetail:
+            // 精细识物/读字宁可多花 ~0.3s 也要极致准确：内存充裕用 960px 超清，偏紧保命降 768/576px！
+            if availableMemoryMB >= 850 {
+                resizeSide = 960
+            } else if availableMemoryMB >= 600 {
+                resizeSide = 768
+            } else {
+                resizeSide = 576
+            }
+        case .panoramicGuide:
             resizeSide = availableMemoryMB >= 650 ? max(context.scanTier.imageLongSide, 768) : 576
         case .voiceQuestion:
             resizeSide = context.scanTier.imageLongSide
@@ -1637,7 +1645,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
             switch context.inspectMode {
             case .panoramicGuide(let env):
                 maxTokens = 68
-                temperature = 0.25
+                temperature = 0.0
                 switch env {
                 case .auto:
                     prompt = """
@@ -1670,12 +1678,14 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 }
 
             case .closeUpDetail:
-                maxTokens = 64
-                temperature = 0.20
+                maxTokens = 72
+                temperature = 0.0
                 prompt = """
-                你是盲人近距离识物与读包装助手。只用一句简洁自然中文（35字内），说完立刻结束。
-                严禁分条编号（禁止1. 2. 3.），严禁输出“具体细分品类：”“外观特征：”“无包装”“无标签”“无文字”等模板废话，严禁重复任何词语。
-                规则：若是遥控器/剃须刀/水杯/打火机/手机等日用品，直接说品牌、细分品类和一眼可辨的特征（如“格力白色空调遥控器，带显示屏和制冷制热键”“黑色中国移动电视遥控器，带数字键和语音键”），不要逐个念按键也不要提有没有标签；若是食品/药品/日化包装袋或盒子，直接念出品牌、品名与关键净含量、规格或保质期，自动忽略OCR乱码且只念一遍。
+                你是盲人近距离精细识物与读字助手。只根据眼前真实画面与OCR结果，用一句简洁自然中文（40字内）直接回答，说完立刻结束。
+                严禁分条编号（禁止1. 2. 3.），严禁编造画面里没有的东西，严禁输出“具体品类：”“无包装”“无标签”“无文字”等模板废话，严禁重复词语。
+                判断规则：
+                若画面主要是告示牌、疏散图、门牌、说明书、菜单、食品药品或日化包装，直接念出标题、品牌品名与核心要点（如净含量、逃生指示、号码），自动忽略乱码且只念一遍；
+                若画面主要是实物器具，直接说出它的具体细分品类、颜色品牌与一眼可辨的构造特征（如按键、屏幕、刀头、材质等），不要逐个念无关小字。
                 \(ocrHint)
                 问题：\(q)
                 """

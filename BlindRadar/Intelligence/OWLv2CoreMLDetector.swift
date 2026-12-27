@@ -177,16 +177,17 @@ final class OWLv2CoreMLDetector {
     private func matchEntry(for target: String) -> VocabFile.Entry? {
         let q = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return nil }
-        // 1. 精确命中 canonical 或 alias
+        // 1. 精确命中 canonical 或 alias（包括 1 字精准词如“锅/碗/门/床/鞋/车/书/笔”）
         if let exact = entries.first(where: { entry in
             entry.canonical.lowercased() == q || entry.aliases.contains(where: { $0.lowercased() == q })
         }) {
             return exact
         }
-        // 2. 包含匹配（优先最长 alias，防止“鞋”抢先匹配“鞋盒”）
+        // 2. 多字包含匹配（仅允许 >= 2 字别名互相包含，严防单字“门/车/包/灯”误劫持无关多字新词！）
+        guard q.count >= 2 else { return nil }
         var best: (entry: VocabFile.Entry, matchLen: Int)?
         for entry in entries {
-            for alias in entry.aliases {
+            for alias in entry.aliases where alias.count >= 2 {
                 let a = alias.lowercased()
                 if q.contains(a) || a.contains(q) {
                     let scoreLen = min(q.count, a.count)
