@@ -1185,19 +1185,8 @@ final class SpatialMemoryBuffer {
     /// 阶段 1【任意位置先朝向区域锚点原地搜索】提示词：
     /// 只指挥旋转度数与抬头/低头度数，绝不让用户直接走到锚点脸上导致视野过小看不到物品！
     static func formatRemoteAimGuidance(yawDeg: Float, pitchErrDeg: Float, distance: Float) -> String {
-        let absYaw = abs(yawDeg)
-        let roundedYaw = max(10, Int((absYaw / 5.0).rounded()) * 5)
         var parts: [String] = []
-
-        if absYaw <= 18 {
-            parts.append("方向已对准")
-        } else if absYaw >= 160 {
-            parts.append("请原地向后转180度对准")
-        } else if yawDeg > 0 {
-            parts.append("请原地向右转\(roundedYaw)度对准")
-        } else {
-            parts.append("请原地向左转\(roundedYaw)度对准")
-        }
+        parts.append(RadarGuidanceEngine.formatHorizontalTurn(yawDeg: yawDeg, inPlace: true))
 
         if abs(pitchErrDeg) >= 12 {
             let pDeg = max(10, Int((abs(pitchErrDeg) / 5.0).rounded()) * 5)
@@ -1215,19 +1204,8 @@ final class SpatialMemoryBuffer {
     }
 
     static func formatTurnBackDirection(angleDeg: Float, distance: Float, pitchDiffDeg: Float? = nil) -> String {
-        let absAngle = abs(angleDeg)
-        let roundedDeg = max(10, Int((absAngle / 5.0).rounded()) * 5)
-
         var parts: [String] = []
-        if absAngle <= 18 {
-            parts.append("已在正前方")
-        } else if absAngle >= 160 {
-            parts.append("请向后转180度")
-        } else if angleDeg > 0 {
-            parts.append("请向右转\(roundedDeg)度")
-        } else {
-            parts.append("请向左转\(roundedDeg)度")
-        }
+        parts.append(RadarGuidanceEngine.formatHorizontalTurn(yawDeg: angleDeg, inPlace: false))
 
         if let pDiff = pitchDiffDeg, abs(pDiff) >= 12 {
             let pDeg = max(10, Int((abs(pDiff) / 5.0).rounded()) * 5)

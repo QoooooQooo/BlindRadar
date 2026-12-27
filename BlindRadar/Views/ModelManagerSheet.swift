@@ -18,7 +18,28 @@ struct ModelManagerSheet: View {
                         .font(.subheadline)
                 }
 
-                // 2. 盲人安全守护与硬件辅助
+                // 2. Phase 2 真实盲人无障碍与空间听觉设置
+                Section(header: Text("盲人无障碍与 3D 空间听觉（Phase 2）"), footer: Text("提示：可在 iPhone「设置 → 操作按钮 → 快捷指令」绑定“盲人雷达：开始说话”，实现息屏侧边键一键盲操；开启旁白(VoiceOver)时支持双指双击魔术手势与双指画 Z 急停，戴 AirPods 默认保持高清立体声 A2DP 3D 听声辨位。")) {
+                    Toggle("时钟方位引导（如“2点钟方向”，关闭切精准度数）", isOn: $vm.useClockFaceGuidance)
+                        .font(.subheadline)
+                    Toggle("开发者调试模式（关闭即进入极简固定4键盲人纯净界面）", isOn: $vm.isDebugModeEnabled)
+                        .font(.subheadline)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("播报语速（非旁白模式）")
+                                .font(.subheadline)
+                            Spacer()
+                            Text(String(format: "%.2fx", vm.speechRate / 0.50))
+                                .font(.caption.monospaced())
+                                .foregroundColor(.secondary)
+                        }
+                        Slider(value: $vm.speechRate, in: 0.42...0.65, step: 0.02)
+                    }
+                    Toggle("口袋模式用蓝牙耳机麦（说话时会临时切单声道）", isOn: $vm.preferBluetoothMic)
+                        .font(.subheadline)
+                }
+
+                // 3. 盲人安全守护与硬件辅助
                 Section(header: Text("盲人安全守护与硬件控制")) {
                     Toggle("实体音量键盲操（关闭即可正常调音量）", isOn: $vm.isVolumeKeyBlindControlEnabled)
                         .font(.subheadline)

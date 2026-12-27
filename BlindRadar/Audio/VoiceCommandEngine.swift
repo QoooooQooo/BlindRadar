@@ -41,6 +41,9 @@ final class VoiceCommandEngine: NSObject {
     /// 开始一次语音提问（说完自动停顿提交）
     func startListening() {
         stopListening()
+        if BlindRadarAudioSession.preferBluetoothMic {
+            BlindRadarAudioSession.configure(forVoiceListening: true)
+        }
 
         guard let recognizer = speechRecognizer, recognizer.isAvailable else {
             onError?("中文语音识别暂不可用")
@@ -133,6 +136,9 @@ final class VoiceCommandEngine: NSObject {
 
         if isListeningInternal {
             isListeningInternal = false
+            if BlindRadarAudioSession.preferBluetoothMic {
+                BlindRadarAudioSession.configure(forVoiceListening: false)
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.onListeningStateChanged?(false)
             }

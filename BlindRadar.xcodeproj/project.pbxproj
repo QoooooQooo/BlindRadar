@@ -20,6 +20,7 @@
 		A1B2C3D4E5F60718293A4B5C /* TargetLockOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E2D3C4B5A60718293A4B5D /* TargetLockOverlayView.swift */; };
 		75628E832B173A79A78C0748 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41D103445FE21E8FBB0D7ACE /* ContentView.swift */; };
 		758B9C99E31EC425ED9353F6 /* VolumeButtonController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 425C04D5CDA39BDBDF396D3E /* VolumeButtonController.swift */; };
+		112233445566778899AABBCC /* BlindRadarIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2233445566778899AABBCCDD /* BlindRadarIntents.swift */; };
 		899BDCA5DD5133D66F0B5648 /* SpeechFeedbackEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BE273343C14685979B585E4 /* SpeechFeedbackEngine.swift */; };
 		8C6175E7D4401E660D1F31DF /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E9A1EFDECF13DB0678CCC4DC /* Assets.xcassets */; };
 		8E6A4633CFCC60C10F2E8354 /* DetectedItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85A6D51F79DB3A241DBEE71C /* DetectedItem.swift */; };
@@ -42,6 +43,7 @@
 		F1E2D3C4B5A60718293A4B5D /* TargetLockOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TargetLockOverlayView.swift; sourceTree = "<group>"; };
 		41D103445FE21E8FBB0D7ACE /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		425C04D5CDA39BDBDF396D3E /* VolumeButtonController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VolumeButtonController.swift; sourceTree = "<group>"; };
+		2233445566778899AABBCCDD /* BlindRadarIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlindRadarIntents.swift; sourceTree = "<group>"; };
 		44C2858AD6FD5D63591A99F9 /* SceneQAProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneQAProvider.swift; sourceTree = "<group>"; };
 		53D4153FA756A4845336D0F8 /* FrameSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrameSource.swift; sourceTree = "<group>"; };
 		62875CBCC0AAF2B0D4CB5860 /* ARCameraEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ARCameraEngine.swift; sourceTree = "<group>"; };
@@ -125,6 +127,7 @@
 				22A314CB661763DEBB9A24B7 /* VoiceCommandEngine.swift */,
 				E1199948438A13333366D472 /* RadarGuidanceEngine.swift */,
 				425C04D5CDA39BDBDF396D3E /* VolumeButtonController.swift */,
+				2233445566778899AABBCCDD /* BlindRadarIntents.swift */,
 			);
 			path = Audio;
 			sourceTree = "<group>";
@@ -265,6 +268,7 @@
 				ED63720BE6EFC9496C077CCB /* VoiceCommandEngine.swift in Sources */,
 				1E897DDF3196A4DF8D7DCDE2 /* RadarGuidanceEngine.swift in Sources */,
 				758B9C99E31EC425ED9353F6 /* VolumeButtonController.swift in Sources */,
+				112233445566778899AABBCC /* BlindRadarIntents.swift in Sources */,
 				530F99F0CE793038764AD520 /* BlindRadarViewModel.swift in Sources */,
 				4B6DA80DA7D7D0BE37C83906 /* ARCameraPreviewView.swift in Sources */,
 				ABC989003F3D42621BA5BE6D /* ModelManagerSheet.swift in Sources */,

@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import CoreHaptics
+import CoreMotion
 import UIKit
 
 /// 3D 空间音频（听声辨位）+ 三种语义触觉震动引导引擎
@@ -23,8 +24,23 @@ final class RadarGuidanceEngine {
     private let warningImpact = UIImpactFeedbackGenerator(style: .heavy)
 
     private var lastPingTime: Date = .distantPast
+    private var lastBeaconTime: Date = .distantPast
     private var lastCollisionWarningTime: Date = .distantPast
     private var wasLocked: Bool = false
+
+    /// Phase 2: AirPods (Pro / Max / 3 / 4) 实时头部追踪，让 3D 听声辨位声场在转头时锁死物理方向！
+    private let headphoneMotion = CMHeadphoneMotionManager()
+    private let motionQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.jack.blindradar.headphoneMotion"
+        q.maxConcurrentOperationCount = 1
+        return q
+    }()
+    private var headBaselineYawRad: Double?
+    private(set) var isHeadTrackingActive: Bool = false
+
+    /// 全局方位播报习惯（true = 盲人认知负担最低的“时钟方位 1~12点”，false = 精准角度度数）
+    static var useClockFaceGuidance: Bool = true
 
     var isEnabled: Bool = true
 
@@ -57,14 +73,132 @@ final class RadarGuidanceEngine {
         } catch {
             print("[RadarGuidance] 3D 音频引擎启动失败: \(error.localizedDescription)")
         }
+        startHeadphoneTrackingIfAvailable()
     }
 
     func stop() {
         wasLocked = false
+        stopHeadphoneTracking()
         if isEngineStarted {
             playerNode.stop()
             audioEngine.stop()
             isEngineStarted = false
+        }
+    }
+
+    private func startHeadphoneTrackingIfAvailable() {
+        guard headphoneMotion.isDeviceMotionAvailable, !headphoneMotion.isDeviceMotionActive else { return }
+        headBaselineYawRad = nil
+        headphoneMotion.startDeviceMotionUpdates(to: motionQueue) { [weak self] motion, _ in
+            guard let self = self, let m = motion else { return }
+            let yawRad = m.attitude.yaw
+            if self.headBaselineYawRad == nil {
+                self.headBaselineYawRad = yawRad
+            }
+            let relYawDeg = Float((yawRad - (self.headBaselineYawRad ?? yawRad)) * 180.0 / .pi)
+            let pitchDeg = Float(m.attitude.pitch * 180.0 / .pi)
+            let rollDeg = Float(m.attitude.roll * 180.0 / .pi)
+            self.environmentNode.listenerAngularOrientation = AVAudio3DAngularOrientation(
+                yaw: relYawDeg,
+                pitch: max(-45, min(45, pitchDeg)),
+                roll: max(-30, min(30, rollDeg))
+            )
+            self.isHeadTrackingActive = true
+        }
+    }
+
+    private func stopHeadphoneTracking() {
+        if headphoneMotion.isDeviceMotionActive {
+            headphoneMotion.stopDeviceMotionUpdates()
+        }
+        headBaselineYawRad = nil
+        isHeadTrackingActive = false
+        environmentNode.listenerAngularOrientation = AVAudio3DAngularOrientation(yaw: 0, pitch: 0, roll: 0)
+    }
+
+    /// 每次切换寻物或重新对准时，重置耳机相对朝向零点，保持与手机朝向一致
+    func recenterHeadTracking() {
+        headBaselineYawRad = nil
+    }
+
+    /// Phase 2 (Soundscape / Making Objects Speak 3D 空间信标)：
+    /// 目标尚未进入镜头但已知其 3D 方位时，发射柔和的 3D 方向信标音（AirPods A2DP 立体声下直接从真实方位传出！）：
+    /// - 偏离 > 18°：低疲劳单脉冲从目标真实左右/后方响起，引导自然转身；
+    /// - 对准正前方（<= 18°）：清脆上扬和声双音，一听就知道“脸朝对了”！
+    func update3DDirectionBeacon(relativeYawDeg: Float, relativePitchDeg: Float, distanceMeters: Float) {
+        guard isEnabled else { return }
+        let now = Date()
+        let absYaw = abs(relativeYawDeg)
+        let isAligned = absYaw <= 18.0
+        let interval: TimeInterval = isAligned ? 0.85 : 1.15
+        guard now.timeIntervalSince(lastBeaconTime) >= interval else { return }
+        lastBeaconTime = now
+
+        if !isEngineStarted { start() }
+        let yawRad = relativeYawDeg * (.pi / 180.0)
+        let pitchRad = max(-45, min(45, relativePitchDeg)) * (.pi / 180.0)
+        let r = max(0.6, min(4.0, distanceMeters))
+        let x = sin(yawRad) * cos(pitchRad) * r
+        let y = sin(pitchRad) * r
+        let z = -cos(yawRad) * cos(pitchRad) * r
+        playerNode.position = AVAudio3DPoint(x: x, y: y, z: z)
+
+        if isAligned {
+            playTone(frequency: 784.0, duration: 0.045, volume: 0.24)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.055) { [weak self] in
+                self?.playTone(frequency: 1046.5, duration: 0.055, volume: 0.26)
+            }
+        } else {
+            let freq = absYaw >= 120 ? 392.0 : 523.25
+            playTone(frequency: freq, duration: 0.05, volume: 0.22)
+        }
+    }
+
+    // MARK: - Phase 2: 盲人低认知负荷时钟方位格式化（1~12点）与精准角度双模式
+
+    /// 将水平偏转角（正=右，负=左，0=正前）转为盲人最直觉的时钟方位（如“2点钟方向”）
+    static func clockFaceLabel(for yawDeg: Float) -> String {
+        // 归一化到 [-180, 180]
+        var a = yawDeg.truncatingRemainder(dividingBy: 360.0)
+        if a > 180 { a -= 360 }
+        if a < -180 { a += 360 }
+
+        // 每 30° 对应 1 个钟点，0°=12点，+30°=1点，+90°=3点，±180°=6点，-90°=9点
+        let normalized = a < 0 ? (a + 360.0) : a
+        let hour = (Int((normalized / 30.0).rounded()) % 12)
+        switch hour {
+        case 0: return "12点钟正前方"
+        case 3: return "3点钟正右方"
+        case 6: return "6点钟正后方"
+        case 9: return "9点钟正左方"
+        default: return "\(hour)点钟方向"
+        }
+    }
+
+    /// 统一生成水平转向提示（默认时钟方位，可切换精准角度）
+    static func formatHorizontalTurn(
+        yawDeg: Float,
+        useClockFace: Bool = useClockFaceGuidance,
+        inPlace: Bool = false
+    ) -> String {
+        let absYaw = abs(yawDeg)
+        if absYaw <= 18 {
+            return inPlace ? "方向已对准" : "已在正前方"
+        }
+        if useClockFace {
+            let clock = clockFaceLabel(for: yawDeg)
+            if absYaw >= 160 {
+                return inPlace ? "在\(clock)，请原地向后转" : "在\(clock)，请向后转"
+            }
+            let side = yawDeg > 0 ? "向右转" : "向左转"
+            return inPlace ? "在\(clock)，请原地\(side)" : "在\(clock)，请\(side)"
+        } else {
+            let rounded = max(10, Int((absYaw / 5.0).rounded()) * 5)
+            if absYaw >= 160 {
+                return inPlace ? "请原地向后转180度对准" : "请向后转180度"
+            }
+            let dir = yawDeg > 0 ? "向右转" : "向左转"
+            return inPlace ? "请原地\(dir)\(rounded)度对准" : "请\(dir)\(rounded)度"
         }
     }
 

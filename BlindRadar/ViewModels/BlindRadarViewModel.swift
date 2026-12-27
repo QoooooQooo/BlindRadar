@@ -4,6 +4,7 @@ import ARKit
 import CoreVideo
 import Vision
 import Combine
+import MediaPlayer
 import simd
 
 /// 盲人居家寻物 & 识图体验版编排器（Qwen3-VL-2B 原生 2D 视觉锁框 + 60FPS 光流追踪 + 触觉微调震动 + 空间磁滞防乱跳）：
@@ -76,6 +77,23 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var cameraCoachHint: String? = nil
     @Published var isSoundEffectsOn: Bool = true {
         didSet { radarEngine.isEnabled = isSoundEffectsOn }
+    }
+    /// Phase 2: 盲人低认知负荷时钟方位引导（默认开启：如“2点钟方向”，关闭切回精准度数）
+    @Published var useClockFaceGuidance: Bool = true {
+        didSet { RadarGuidanceEngine.useClockFaceGuidance = useClockFaceGuidance }
+    }
+    /// Phase 2: 开发者调试模式（默认开启便于核对 AR 坐标/帧率/采集；关闭立即进入极简固定 4 键盲人纯净 VoiceOver 界面！）
+    @Published var isDebugModeEnabled: Bool = true
+    /// Phase 2: 自定义播报语速（0.42~0.65，熟手盲人常偏好 0.54~0.60）
+    @Published var speechRate: Float = 0.50 {
+        didSet { speechEngine.speechRate = speechRate }
+    }
+    /// Phase 2: 是否允许语音指令切到蓝牙耳机麦（开启会在说话时临时降级为 HFP 单声道，默认关闭保持全时 A2DP 3D 立体声！）
+    @Published var preferBluetoothMic: Bool = false {
+        didSet {
+            BlindRadarAudioSession.preferBluetoothMic = preferBluetoothMic
+            BlindRadarAudioSession.configure(forVoiceListening: false)
+        }
     }
     @Published var isVolumeKeyBlindControlEnabled: Bool = false {
         didSet {
@@ -190,11 +208,24 @@ final class BlindRadarViewModel: ObservableObject {
     private var rejectedWorldPositionsForCurrentSearch: [SIMD3<Float>] = []
 
     private var memoryWarningObserver: NSObjectProtocol?
+    private var intentActionObserver: NSObjectProtocol?
 
     init() {
         self.hasLiDAR = cameraEngine.isLiDARSupported
         self.vlmStates = mlxQA.modelStates
+        RadarGuidanceEngine.useClockFaceGuidance = self.useClockFaceGuidance
+        speechEngine.speechRate = self.speechRate
         setupBindings()
+        setupHeadphoneRemoteCommands()
+        intentActionObserver = NotificationCenter.default.addObserver(
+            forName: BlindRadarIntentBus.didReceiveActionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.consumePendingSystemIntent()
+            }
+        }
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -212,6 +243,9 @@ final class BlindRadarViewModel: ObservableObject {
 
     deinit {
         if let obs = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let obs = intentActionObserver {
             NotificationCenter.default.removeObserver(obs)
         }
     }
@@ -250,6 +284,47 @@ final class BlindRadarViewModel: ObservableObject {
             if !granted {
                 self.assistantMessage = "请在系统设置中允许麦克风和语音识别权限"
             }
+        }
+        consumePendingSystemIntent()
+    }
+
+    /// Phase 2: 蓝牙/AirPods 耳机播放暂停键免看屏盲操（单击开关语音聆听或停止当前寻物）
+    private func setupHeadphoneRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.handleMagicTap()
+            }
+            return .success
+        }
+    }
+
+    /// Phase 2: VoiceOver 原生双指双击魔术手势（Magic Tap）与耳机按键统一入口
+    func handleMagicTap() {
+        if isListening {
+            voiceEngine.stopListening()
+        } else if activeSearchTarget != nil || isSceneChangeNarrationEnabled || isSceneMappingEnabled {
+            stopAll()
+        } else {
+            toggleVoiceListening()
+        }
+    }
+
+    /// 消费来自 iPhone 侧边操作按钮（Action Button）或 Siri 快捷指令的免看屏动作
+    private func consumePendingSystemIntent() {
+        guard let action = BlindRadarIntentBus.shared.consumePendingAction() else { return }
+        switch action {
+        case .startVoiceListening:
+            toggleVoiceListening()
+        case .findObject(let target):
+            startSearch(targetChinese: target)
+        case .readText:
+            readVisibleText()
+        case .lookAhead:
+            describeCurrentScene()
+        case .stopAll:
+            stopAll()
         }
     }
 
@@ -1715,33 +1790,34 @@ final class BlindRadarViewModel: ObservableObject {
         }
     }
 
-    /// 0.01ms ARKit 3D 防错过护航：走过目标时沉稳喊转身
+    /// 0.01ms ARKit 3D 防错过护航：走过目标时按时钟方位（或角度）沉稳喊转身 + 3D 空间音频信标！
     private func announceTurnBackIfPassed(target: String, anchor: SIMD3<Float>, currentTransform: simd_float4x4) {
         let now = Date()
-        guard now.timeIntervalSince(lastTurnBackAlertTime) >= 4.0, !speechEngine.isSpeaking else { return }
-
-        let (angleDeg, dist) = ARCameraEngine.relativeBearingAndDistance(from: currentTransform, to: anchor)
+        let bearing = ARCameraEngine.relative3DBearing(from: currentTransform, to: anchor)
+        let angleDeg = bearing.yawDeg
+        let dist = bearing.distance3D
         guard dist <= 4.5 else { return }
 
-        let distStr = dist < 0.55 ? "半米内" : String(format: "%.1f米", dist)
-        let roundedDeg = max(15, Int((abs(angleDeg) / 5.0).rounded()) * 5)
-        let cmd: String?
-        if abs(angleDeg) >= 155 {
-            cmd = "走过了，请向后转180度，再往前走\(distStr)"
-        } else if angleDeg >= 55 {
-            cmd = "走过了，请向右转\(roundedDeg)度，再往前走\(distStr)"
-        } else if angleDeg <= -55 {
-            cmd = "走过了，请向左转\(roundedDeg)度，再往前走\(distStr)"
-        } else {
-            cmd = nil
-        }
+        radarEngine.update3DDirectionBeacon(
+            relativeYawDeg: angleDeg,
+            relativePitchDeg: bearing.pitchErrDeg,
+            distanceMeters: dist
+        )
 
-        if let cmd = cmd {
-            lastTurnBackAlertTime = now
-            lastVoiceUpdateTime = now
-            assistantMessage = "↩️ \(cmd)（\(target)）"
-            speechEngine.speak(cmd, interrupt: true)
-        }
+        guard now.timeIntervalSince(lastTurnBackAlertTime) >= 4.0, !speechEngine.isSpeaking else { return }
+        guard abs(angleDeg) >= 55 else { return }
+
+        let distStr = dist < 0.55 ? "半米内" : String(format: "%.1f米", dist)
+        let turnPhrase = RadarGuidanceEngine.formatHorizontalTurn(
+            yawDeg: angleDeg,
+            useClockFace: useClockFaceGuidance,
+            inPlace: false
+        )
+        let cmd = "走过了，\(turnPhrase)，约\(distStr)"
+        lastTurnBackAlertTime = now
+        lastVoiceUpdateTime = now
+        assistantMessage = "↩️ \(cmd)（\(target)）"
+        speechEngine.speak(cmd, interrupt: true)
     }
 
     private func runSceneChangeStep(packet: CameraFramePacket) async {
@@ -2083,10 +2159,16 @@ final class BlindRadarViewModel: ObservableObject {
             let dist = bearing.distance3D
             let distStr = dist < 0.55 ? "半米内" : String(format: "%.1f米", dist)
             let absAngle = abs(angleDeg)
-            let roundedHorizDeg = max(10, Int((absAngle / 5.0).rounded()) * 5)
             let roundedPitchDeg = max(10, Int((abs(pitchDiff) / 5.0).rounded()) * 5)
             let needsTiltUp = pitchDiff > 12.0
             let needsTiltDown = pitchDiff < -12.0
+
+            // Phase 2: 发射 Soundscape 式 3D 空间方位音频信标（AirPods A2DP 立体声听声辨位！）
+            radarEngine.update3DDirectionBeacon(
+                relativeYawDeg: angleDeg,
+                relativePitchDeg: pitchDiff,
+                distanceMeters: dist
+            )
 
             let turnHint: String
             var voiceInstruction: String? = nil
@@ -2095,15 +2177,14 @@ final class BlindRadarViewModel: ObservableObject {
             if isZoneSearchStage && dist < 0.75 {
                 turnHint = "离区域太近画面过小 · 请后退一步再对准"
                 voiceInstruction = "离该区域太近画面太小，请后退一步再对准扫描"
-            } else if absAngle >= 160 {
-                turnHint = isZoneSearchStage ? "原地向后转 180° 对准区域" : "向后转 180°"
-                voiceInstruction = isZoneSearchStage ? "请原地向后转180度对准区域" : "请向后转180度"
-            } else if angleDeg > 20 {
-                turnHint = isZoneSearchStage ? "原地向右转 \(roundedHorizDeg)° 对准" : "向右转 \(roundedHorizDeg)°"
-                voiceInstruction = isZoneSearchStage ? "请原地向右转\(roundedHorizDeg)度对准" : "请向右转\(roundedHorizDeg)度"
-            } else if angleDeg < -20 {
-                turnHint = isZoneSearchStage ? "原地向左转 \(roundedHorizDeg)° 对准" : "向左转 \(roundedHorizDeg)°"
-                voiceInstruction = isZoneSearchStage ? "请原地向左转\(roundedHorizDeg)度对准" : "请向左转\(roundedHorizDeg)度"
+            } else if absAngle > 20 {
+                let phrase = RadarGuidanceEngine.formatHorizontalTurn(
+                    yawDeg: angleDeg,
+                    useClockFace: useClockFaceGuidance,
+                    inPlace: isZoneSearchStage
+                )
+                turnHint = "\(phrase)（约\(distStr)）"
+                voiceInstruction = "\(phrase)，约\(distStr)"
             } else if needsTiltUp {
                 turnHint = "水平已正 · 镜头向上抬 \(roundedPitchDeg)°"
                 voiceInstruction = "方向对了，镜头向上抬\(roundedPitchDeg)度"
@@ -2116,8 +2197,8 @@ final class BlindRadarViewModel: ObservableObject {
                 voiceInstruction = "方向已对准，请原地稳住镜头，正在搜索\(target)"
             } else {
                 // 阶段 2 已经知道物品真实物理坐标 → 引导走近伸手拿！
-                turnHint = "已对准物理位置 · 往前走 \(distStr)"
-                voiceInstruction = dist >= 0.55 ? "方向已对准，请往前走\(distStr)" : nil
+                turnHint = "12点正前方 · 往前走 \(distStr)"
+                voiceInstruction = dist >= 0.55 ? "正前方，请往前走\(distStr)" : nil
                 radarEngine.updateLockedHapticAim(normalizedCenterX: 0.5, normalizedCenterY: 0.5, distanceMeters: dist)
             }
 

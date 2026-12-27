@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 盲人居家寻物 & 识图体验版主界面（默认安静克制 + 双模型级联 + 常用居家快捷寻物）
 struct ContentView: View {
@@ -56,21 +57,22 @@ struct ContentView: View {
             )
             .ignoresSafeArea()
 
-            // 全屏盲人手势：单击说话 / 双击立刻停止 / 长按高清读字
-            Color.clear
-                .contentShape(Rectangle())
-                .ignoresSafeArea()
-                .onTapGesture(count: 2) {
-                    vm.stopAll()
-                }
-                .onTapGesture(count: 1) {
-                    vm.toggleVoiceListening()
-                }
-                .onLongPressGesture(minimumDuration: 0.65) {
-                    vm.readVisibleText()
-                }
-                .accessibilityLabel(vm.isListening ? "正在聆听，轻点停止" : "盲人视觉助手取景区")
-                .accessibilityHint("轻点说话，双击停止，长按高清读字")
+            // 非 VoiceOver 下的全屏快捷手势：开启 iOS 旁白（VoiceOver）时自动让位，改由系统原生双指双击 Magic Tap 与双指画 Z Escape 接管，零焦点冲突！
+            if !UIAccessibility.isVoiceOverRunning {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .ignoresSafeArea()
+                    .onTapGesture(count: 2) {
+                        vm.stopAll()
+                    }
+                    .onTapGesture(count: 1) {
+                        vm.toggleVoiceListening()
+                    }
+                    .onLongPressGesture(minimumDuration: 0.65) {
+                        vm.readVisibleText()
+                    }
+                    .accessibilityHidden(true)
+            }
 
             if isCleanViewport {
                 // 清屏透视调试模式：隐藏全部面板，只留右上角极简恢复/AR锚点小胶囊 + 底部1行半透明识别字幕
@@ -150,6 +152,17 @@ struct ContentView: View {
                         .padding(.horizontal, 14)
                         .padding(.bottom, 16)
                 }
+            } else if !vm.isDebugModeEnabled {
+                // Phase 2 盲人纯净无障碍模式：隐藏全部开发者/视觉调试杂音，固定 4 键肌肉记忆布局 + 100% VoiceOver 原生兼容！
+                VStack(spacing: 10) {
+                    topStatusBar
+                    safetyBanners
+                    Spacer(minLength: 8)
+                    blindPureControlPanel
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
             } else {
                 VStack(spacing: 5) {
                     topStatusBar
@@ -376,6 +389,12 @@ struct ContentView: View {
                 .padding(.bottom, 10)
             }
         }
+        .accessibilityAction(.magicTap) {
+            vm.handleMagicTap()
+        }
+        .accessibilityAction(.escape) {
+            vm.stopAll()
+        }
         .sheet(isPresented: $vm.isShowingModelManager) {
             ModelManagerSheet(vm: vm)
         }
@@ -441,18 +460,35 @@ struct ContentView: View {
             Spacer(minLength: 4)
 
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    isCleanViewport = true
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    vm.isDebugModeEnabled.toggle()
                 }
             } label: {
-                Image(systemName: "viewfinder")
+                Image(systemName: vm.isDebugModeEnabled ? "eye.slash.fill" : "wrench.and.screwdriver.fill")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.cyan)
+                    .foregroundColor(vm.isDebugModeEnabled ? .green : .orange)
                     .padding(6)
                     .background(Color.black.opacity(0.55))
                     .clipShape(Circle())
             }
-            .accessibilityLabel("清屏透视调试模式，收起全部按钮")
+            .accessibilityLabel(vm.isDebugModeEnabled ? "切换到盲人纯净模式" : "切换到调试模式")
+            .accessibilityHint("盲人纯净模式只保留固定四个大按钮，最适合旁白盲操")
+
+            if vm.isDebugModeEnabled {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        isCleanViewport = true
+                    }
+                } label: {
+                    Image(systemName: "viewfinder")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.cyan)
+                        .padding(6)
+                        .background(Color.black.opacity(0.55))
+                        .clipShape(Circle())
+                }
+                .accessibilityLabel("清屏透视调试模式，收起全部按钮")
+            }
 
             Button {
                 vm.toggleTorchManually()
@@ -514,6 +550,20 @@ struct ContentView: View {
                     .background(Color.orange)
                     .cornerRadius(8)
                 }
+                .accessibilityLabel("切换寻物分辨率，当前\(vm.searchResPreset.shortTitle)")
+
+                Button {
+                    vm.useClockFaceGuidance.toggle()
+                } label: {
+                    Text(vm.useClockFaceGuidance ? "🕒 时钟方位" : "📐 精准角度")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(vm.useClockFaceGuidance ? .black : .white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(vm.useClockFaceGuidance ? Color.mint : Color.gray.opacity(0.75))
+                        .cornerRadius(8)
+                }
+                .accessibilityLabel(vm.useClockFaceGuidance ? "当前使用时钟方位提示，轻点切换精准角度" : "当前使用精准角度提示，轻点切换时钟方位")
 
                 Button {
                     vm.toggleDatasetRecording()
@@ -864,6 +914,109 @@ struct ContentView: View {
                     .cornerRadius(11)
                 }
                 .accessibilityLabel(vm.isListening ? "正在聆听语音指令" : "语音提问按钮")
+            }
+        }
+    }
+
+    /// Phase 2 盲人纯净无障碍固定 4 键主操作区（严格稳定位置构建肌肉记忆，零调试杂音，原生 VoiceOver 友好）
+    private var blindPureControlPanel: some View {
+        VStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                if !vm.liveTranscript.isEmpty {
+                    Text(vm.liveTranscript)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.yellow)
+                        .lineLimit(2)
+                }
+                Text(vm.assistantMessage)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(.white)
+                    .lineLimit(3)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Color.black.opacity(0.84))
+            .cornerRadius(14)
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("当前播报状态：\(vm.assistantMessage)")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    quickChip(title: "找鞋子", icon: "shoeprints.fill", color: .orange) { vm.startSearch(targetChinese: "鞋子") }
+                    quickChip(title: "找水杯", icon: "cup.and.saucer.fill", color: .green) { vm.startSearch(targetChinese: "水杯") }
+                    quickChip(title: "找开关", icon: "lightswitch.on", color: .yellow) { vm.startSearch(targetChinese: "灯开关") }
+                    quickChip(title: "找插座", icon: "poweroutlet.type.b.fill", color: .indigo) { vm.startSearch(targetChinese: "插座") }
+                    quickChip(title: "找垃圾桶", icon: "trash.fill", color: .brown) { vm.startSearch(targetChinese: "垃圾桶") }
+                    quickChip(title: "找遥控器", icon: "av.remote.fill", color: .pink) { vm.startSearch(targetChinese: "遥控器") }
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    vm.describeCurrentScene()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "eye.fill").font(.system(size: 20, weight: .bold))
+                        Text("看前面").font(.system(size: 14, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity, minHeight: 62)
+                    .background(Color.purple.opacity(0.92))
+                    .cornerRadius(14)
+                }
+                .accessibilityLabel("看前面")
+                .accessibilityHint("拍一帧简短播报正前方物体与距离")
+
+                Button {
+                    vm.readVisibleText()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: "doc.text.viewfinder").font(.system(size: 20, weight: .bold))
+                        Text("读文字").font(.system(size: 14, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity, minHeight: 62)
+                    .background(Color.teal.opacity(0.92))
+                    .cornerRadius(14)
+                }
+                .accessibilityLabel("读文字")
+                .accessibilityHint("离线高清识别药盒、包装或快递单上的文字")
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    vm.toggleVoiceListening()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: vm.isListening ? "waveform.circle.fill" : "mic.fill")
+                            .font(.system(size: 20, weight: .bold))
+                        Text(vm.isListening ? "正在听你说..." : "语音找物")
+                            .font(.system(size: 16, weight: .bold))
+                    }
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity, minHeight: 60)
+                    .background(vm.isListening ? Color.yellow : Color.green)
+                    .cornerRadius(14)
+                }
+                .accessibilityLabel(vm.isListening ? "正在聆听，轻点结束说话" : "语音找物")
+                .accessibilityHint("也可随时双指双击屏幕开始或停止")
+
+                Button {
+                    vm.stopAll()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 20, weight: .bold))
+                        Text("停止")
+                            .font(.system(size: 16, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(width: 112, height: 60)
+                    .background(Color.red.opacity(0.92))
+                    .cornerRadius(14)
+                }
+                .accessibilityLabel("停止播报与寻物")
+                .accessibilityHint("也可双指画 Z 字立即停止")
             }
         }
     }
