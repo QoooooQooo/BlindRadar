@@ -4,3 +4,14 @@ xcuserdata/
 DerivedData/
 build/
 .build/
+.venv/
+__pycache__/
+*.mlpackage/
+*.mlmodelc/
+*.bin
+*.safetensors
+*.gguf
+*.arworldmap
+DebugLogs/
+Dataset/
+scripts/owlv2/export/
