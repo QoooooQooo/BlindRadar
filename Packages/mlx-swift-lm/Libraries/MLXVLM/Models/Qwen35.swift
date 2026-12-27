@@ -1016,7 +1016,9 @@ enum Qwen35Language {
             let faMaskMode = createAttentionMask(
                 h: hiddenStates, cache: cacheArray?[faIdx], returnArray: false)
             let ssmMask = createSSMMask(h: hiddenStates, cache: cacheArray?[ssmIdx] as? MambaCache)
-            let isPrefill = hiddenStates.dim(1) > 16
+            let seqLen = hiddenStates.dim(1)
+            let isPrefill = seqLen > 16
+            let prefillEvalStride = seqLen <= 1200 ? 12 : 4
 
             for (index, layer) in layers.enumerated() {
                 let layerSSMMask = layer.isLinear ? ssmMask : nil
@@ -1027,15 +1029,19 @@ enum Qwen35Language {
                     cache: cacheArray?[index],
                     positionIds: positionIds
                 )
-                if isPrefill && ((index + 1) % 4 == 0 || index == layers.count - 1) {
+                if isPrefill && ((index + 1) % prefillEvalStride == 0 || index == layers.count - 1) {
                     var toEval: [MLXArray] = [hiddenStates]
-                    let startLayer = max(0, index - 3)
+                    let startLayer = max(0, index - prefillEvalStride + 1)
                     for cIdx in startLayer ... index {
                         if let st = cacheArray?[cIdx]?.state {
                             toEval.append(contentsOf: st)
                         }
                     }
-                    eval(toEval)
+                    if index == layers.count - 1 {
+                        eval(toEval)
+                    } else {
+                        asyncEval(toEval)
+                    }
                 }
             }
 

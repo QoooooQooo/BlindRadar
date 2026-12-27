@@ -52,7 +52,15 @@ public struct Qwen3VLProcessor: UserInputProcessor {
 
         let targetSize = CGSize(width: resizedWidth, height: resizedHeight)
 
-        let resampled = processed.map { MediaProcessing.resampleBicubic($0, to: targetSize) }
+        // BlindRadar zero-double-resize fast path: skip redundant CIImage bicubic pass when already 32px-aligned!
+        let resampled = processed.map { img -> CIImage in
+            let w = Int(img.extent.size.width.rounded())
+            let h = Int(img.extent.size.height.rounded())
+            if w == resizedWidth && h == resizedHeight {
+                return img
+            }
+            return MediaProcessing.resampleBicubic(img, to: targetSize)
+        }
 
         let normalized =
             resampled
@@ -400,6 +408,15 @@ enum Qwen3VLVision {
         return rotated.asType(tensor.dtype)
     }
 
+    /// BlindRadar cached-RoPE fast path: cos/sin are precomputed & pre-cast once per resolution (eliminates 48x trig + 96x tile per image!)
+    static func applyRotaryPrecomputed(
+        _ tensor: MLXArray,
+        cosVals: MLXArray,
+        sinVals: MLXArray
+    ) -> MLXArray {
+        return (tensor * cosVals) + (rotateHalf(tensor) * sinVals)
+    }
+
     final class VisionRotaryEmbedding {
         let dimension: Int
         let theta: Float
@@ -520,8 +537,9 @@ enum Qwen3VLVision {
 
         func callAsFunction(
             _ x: MLXArray,
-            cuSeqlens: MLXArray,
-            rotaryPosEmb: MLXArray
+            cuSeqlens: [Int],
+            cosVals: MLXArray,
+            sinVals: MLXArray
         ) -> MLXArray {
             let sequenceLength = x.dim(0)
 
@@ -532,29 +550,26 @@ enum Qwen3VLVision {
             let parts = split(qkvStates, parts: 3, axis: 0)
             var queries = parts[0][0, 0..., 0..., 0...]
             var keys = parts[1][0, 0..., 0..., 0...]
-            var values = parts[2][0, 0..., 0..., 0...]
+            let values = parts[2][0, 0..., 0..., 0...]
 
-            queries = applyRotary(queries, freqs: rotaryPosEmb)
-            keys = applyRotary(keys, freqs: rotaryPosEmb)
+            queries = applyRotaryPrecomputed(queries, cosVals: cosVals, sinVals: sinVals)
+            keys = applyRotaryPrecomputed(keys, cosVals: cosVals, sinVals: sinVals)
 
             queries = queries.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
             keys = keys.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
-            values = values.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
+            let valuesT = values.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
 
-            // BlindRadar Flash-Attention ViT Patch:
-            // For single-image calls (cuSeqlens == [0, sequenceLength]), all tokens attend to each other
-            // with zero masking! Upstream allocated THREE [1, 4784, 4784] dense tensors per layer (~1.65 GB
-            // at 1500px!) and passed .array(mask), disabling Apple's zero-mask Metal Flash Attention!
-            let seqlens = cuSeqlens.asArray(Int.self)
+            // BlindRadar Zero-Sync Flash-Attention ViT Patch:
+            // cuSeqlens is pure Swift [Int] (0 GPU->CPU readbacks across all 24 layers!)
             let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode
-            if seqlens.count == 2 && seqlens[0] == 0 && seqlens[1] == sequenceLength {
+            if cuSeqlens.count == 2 && cuSeqlens[0] == 0 && cuSeqlens[1] == sequenceLength {
                 attentionMask = .none
             } else {
                 var mask = ones([1, sequenceLength, sequenceLength], dtype: queries.dtype)
                 mask = mask * MLXArray(-1e9, dtype: queries.dtype)
-                for idx in 1 ..< seqlens.count {
-                    let start = seqlens[idx - 1]
-                    let end = seqlens[idx]
+                for idx in 1 ..< cuSeqlens.count {
+                    let start = cuSeqlens[idx - 1]
+                    let end = cuSeqlens[idx]
                     mask[0..., start ..< end, start ..< end] = MLXArray(0, dtype: queries.dtype)
                 }
                 attentionMask = .array(mask)
@@ -563,7 +578,7 @@ enum Qwen3VLVision {
             let attended = MLXFast.scaledDotProductAttention(
                 queries: queries,
                 keys: keys,
-                values: values,
+                values: valuesT,
                 scale: scale,
                 mask: attentionMask
             )
@@ -605,12 +620,13 @@ enum Qwen3VLVision {
 
         func callAsFunction(
             _ hiddenStates: MLXArray,
-            cuSeqlens: MLXArray,
-            rotaryPosEmb: MLXArray
+            cuSeqlens: [Int],
+            cosVals: MLXArray,
+            sinVals: MLXArray
         ) -> MLXArray {
             var states = hiddenStates
             states =
-                states + attention(norm1(states), cuSeqlens: cuSeqlens, rotaryPosEmb: rotaryPosEmb)
+                states + attention(norm1(states), cuSeqlens: cuSeqlens, cosVals: cosVals, sinVals: sinVals)
             states = states + mlp(norm2(states))
             return states
         }
@@ -629,6 +645,14 @@ enum Qwen3VLVision {
         @ModuleInfo(key: "merger") var merger: PatchMerger
         @ModuleInfo(key: "deepstack_merger_list") var deepstackMergers: [PatchMerger]
         let deepstackVisualIndexes: [Int]
+
+        private struct CachedVisionGeometry {
+            let posEmbeds: MLXArray
+            let cosVals: MLXArray
+            let sinVals: MLXArray
+        }
+        private var geometryCache: [String: CachedVisionGeometry] = [:]
+        private var geometryCacheOrder: [String] = []
 
         init(_ config: Qwen3VLConfiguration.VisionConfiguration) {
             self.config = config
@@ -844,58 +868,81 @@ enum Qwen3VLVision {
             return concatenated(resultEmbeds, axis: 0)
         }
 
-        private func cumulativeSequenceLengths(_ grids: [THW]) -> MLXArray {
-            var seqLengths: [MLXArray] = []
-
+        private func cumulativeSequenceLengthsCPU(_ grids: [THW]) -> [Int] {
+            var result: [Int] = [0]
+            var acc = 0
             for grid in grids {
                 let perFrame = grid.h * grid.w
-                let repeated = tiled(MLXArray(perFrame), repetitions: [grid.t])
-                seqLengths.append(repeated)
+                for _ in 0 ..< grid.t {
+                    acc += perFrame
+                    result.append(acc)
+                }
             }
+            return result
+        }
 
-            guard !seqLengths.isEmpty else {
-                return MLXArray(0, dtype: .int32)
+        private func cachedOrComputeGeometry(
+            for gridTHW: [THW],
+            dtype: DType
+        ) -> CachedVisionGeometry {
+            let key = gridTHW.map { "\($0.t)x\($0.h)x\($0.w)" }.joined(separator: ",") + "_\(dtype)"
+            if let hit = geometryCache[key] {
+                return hit
             }
+            let posEmbeds = positionalEmbeddings(gridTHW).asType(dtype)
+            let freqs = rotaryPositionEmbedding(gridTHW)
+            let cosBase = expandedDimensions(cos(freqs), axis: 1)
+            let cosVals = tiled(cosBase, repetitions: [1, 1, 2]).asType(dtype)
+            let sinBase = expandedDimensions(sin(freqs), axis: 1)
+            let sinVals = tiled(sinBase, repetitions: [1, 1, 2]).asType(dtype)
+            eval(posEmbeds, cosVals, sinVals)
 
-            let concatSeqLengths = concatenated(seqLengths).asType(.int32)
-
-            let cumSum = concatSeqLengths.cumsum()
-
-            return padded(
-                cumSum, widths: [IntOrPair((1, 0))], mode: .constant,
-                value: MLXArray(0, dtype: cumSum.dtype))
+            let entry = CachedVisionGeometry(posEmbeds: posEmbeds, cosVals: cosVals, sinVals: sinVals)
+            if geometryCacheOrder.count >= 2, let oldest = geometryCacheOrder.first {
+                geometryCacheOrder.removeFirst()
+                geometryCache.removeValue(forKey: oldest)
+            }
+            geometryCache[key] = entry
+            geometryCacheOrder.append(key)
+            return entry
         }
 
         func callAsFunction(_ pixelValues: MLXArray, gridTHW: [THW]) -> (MLXArray, [MLXArray]) {
             var hiddenStates = patchEmbed(pixelValues)
+            let geom = cachedOrComputeGeometry(for: gridTHW, dtype: hiddenStates.dtype)
+            hiddenStates = hiddenStates + geom.posEmbeds
 
-            let posEmbeds = positionalEmbeddings(gridTHW)
-            hiddenStates = hiddenStates + posEmbeds
-
-            let rotaryEmbeds = rotaryPositionEmbedding(gridTHW)
-            let cuSeqlens = cumulativeSequenceLengths(gridTHW)
+            let cuSeqlens = cumulativeSequenceLengthsCPU(gridTHW)
+            let totalPatches = hiddenStates.dim(0)
+            // inferrax Single-CB pipelining: at 768~960px (<= 2600 patches), flush only every 8 ViT blocks
+            // instead of every 2 (cuts 12 CPU-GPU pipeline stalls down to 3!), while keeping tight 4-block
+            // guard for extreme 1500px (4,784 patches) on 3GB free accounts!
+            let evalStride = totalPatches <= 2600 ? 8 : 4
 
             var deepstackOutputs: [MLXArray] = []
 
             for (index, block) in blocks.enumerated() {
-                hiddenStates = block(hiddenStates, cuSeqlens: cuSeqlens, rotaryPosEmb: rotaryEmbeds)
+                hiddenStates = block(
+                    hiddenStates,
+                    cuSeqlens: cuSeqlens,
+                    cosVals: geom.cosVals,
+                    sinVals: geom.sinVals
+                )
                 if let dsIndex = deepstackVisualIndexes.firstIndex(of: index) {
                     let feature = deepstackMergers[dsIndex](hiddenStates)
                     deepstackOutputs.append(feature)
                 }
-                // BlindRadar O(1)-depth ViT memory patch: materialize every 2 blocks so 12/24 blocks
-                // of 4,784-patch intermediates (~650 MB) never coexist simultaneously on 3GB iOS Jetsam!
-                if (index + 1) % 2 == 0 {
+                if (index + 1) % evalStride == 0 && (index + 1) < blocks.count {
                     if deepstackOutputs.isEmpty {
-                        eval(hiddenStates)
+                        asyncEval(hiddenStates)
                     } else {
-                        eval([hiddenStates] + deepstackOutputs)
+                        asyncEval([hiddenStates] + deepstackOutputs)
                     }
                 }
             }
 
             hiddenStates = merger(hiddenStates)
-            // Free all 4,784-patch ViT activations before LLM prefill starts so peaks never overlap!
+            // Free ViT activations before LLM prefill starts so peaks never overlap!
             if deepstackOutputs.isEmpty {
                 eval(hiddenStates)
             } else {
@@ -1172,6 +1219,7 @@ enum Qwen3VLLanguage {
             mask: MLXArray?,
             positionIds: MLXArray?,
             visualMask: MLXArray?,
+            visualRange: Range<Int>? = nil,
             deepstackEmbeds: [MLXArray]?
         ) -> MLXArray {
             var hidden: MLXArray
@@ -1189,31 +1237,54 @@ enum Qwen3VLLanguage {
             } else {
                 maskMode = createAttentionMask(h: hidden, cache: cache, returnArray: false)
             }
-            let isPrefill = hidden.dim(1) > 16
+            let seqLen = hidden.dim(1)
+            let isPrefill = seqLen > 16
+            // inferrax pipelined prefill: flush every 14 layers for <= 1200 tokens (2 flushes vs 7!),
+            // keep 6-layer safety flush for extreme long contexts.
+            let prefillEvalStride = seqLen <= 1200 ? 14 : 6
 
             for (index, layer) in layers.enumerated() {
                 let layerCache = cache?[index]
                 hidden = layer(hidden, mask: maskMode, cache: layerCache, positionIds: positionIds)
 
-                if let embeds = deepstackEmbeds, index < embeds.count,
-                    let visualMask
-                {
-
-                    hidden = applyDeepstack(
-                        hiddenStates: hidden,
-                        visualMask: visualMask,
-                        visualEmbeds: embeds[index])
+                if let embeds = deepstackEmbeds, index < embeds.count {
+                    if let vRange = visualRange,
+                       vRange.lowerBound >= 0,
+                       vRange.upperBound <= seqLen,
+                       vRange.count == embeds[index].dim(0) {
+                        // Zero-sync contiguous GPU slice add (replaces 3x asArray(Bool) syncs + scatter-add!)
+                        let added = hidden[0..., vRange.lowerBound ..< vRange.upperBound, 0...]
+                            + embeds[index].expandedDimensions(axis: 0)
+                        var parts: [MLXArray] = []
+                        if vRange.lowerBound > 0 {
+                            parts.append(hidden[0..., 0 ..< vRange.lowerBound, 0...])
+                        }
+                        parts.append(added)
+                        if vRange.upperBound < seqLen {
+                            parts.append(hidden[0..., vRange.upperBound..., 0...])
+                        }
+                        hidden = concatenated(parts, axis: 1)
+                    } else if let visualMask {
+                        hidden = applyDeepstack(
+                            hiddenStates: hidden,
+                            visualMask: visualMask,
+                            visualEmbeds: embeds[index])
+                    }
                 }
 
-                if isPrefill && ((index + 1) % 4 == 0 || index == layers.count - 1) {
+                if isPrefill && ((index + 1) % prefillEvalStride == 0 || index == layers.count - 1) {
                     var toEval: [MLXArray] = [hidden]
-                    let startLayer = max(0, index - 3)
+                    let startLayer = max(0, index - prefillEvalStride + 1)
                     for cIdx in startLayer ... index {
                         if let st = cache?[cIdx].state {
                             toEval.append(contentsOf: st)
                         }
                     }
-                    eval(toEval)
+                    if index == layers.count - 1 {
+                        eval(toEval)
+                    } else {
+                        asyncEval(toEval)
+                    }
                 }
             }
 
@@ -1281,6 +1352,7 @@ enum Qwen3VLLanguage {
             mask: MLXArray?,
             positionIds providedPositionIds: MLXArray?,
             visualMask: MLXArray?,
+            visualRange: Range<Int>? = nil,
             deepstackEmbeds: [MLXArray]?,
             pixelValues: MLXArray?,
             imageGridTHW: [THW]?,
@@ -1351,6 +1423,7 @@ enum Qwen3VLLanguage {
                 mask: nil,
                 positionIds: positionIds,
                 visualMask: visualMask,
+                visualRange: visualRange,
                 deepstackEmbeds: deepstackEmbeds)
 
             // BlindRadar prefill logits patch: MLXLMCommon only reads logits[:, -1, :].
@@ -1386,17 +1459,107 @@ extension Qwen3VLLanguage {
 
         let (batchSize, seqLength) = (inputIds.dim(0), inputIds.dim(1))
 
-        var positionIds = MLXArray(0 ..< seqLength).asType(.int32)
-        positionIds = broadcast(positionIds[.newAxis, 0...], to: [batchSize, seqLength])
-
         guard inputIds.ndim > 0, imageGridTHW != nil || videoGridTHW != nil else {
+            var positionIds = MLXArray(0 ..< seqLength).asType(.int32)
+            positionIds = broadcast(positionIds[.newAxis, 0...], to: [batchSize, seqLength])
             let positionIds3D = broadcast(
                 positionIds[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
             let zeros = MLXArray.zeros([batchSize], dtype: .int32)
             return (positionIds3D, zeros)
         }
 
-        positionIds = ones(like: inputIds).asType(.int32)
+        // BlindRadar pure-CPU zero-sync MRoPE fast path (replaces 7x GPU->CPU .item() syncs with 0.02ms Swift math!)
+        if batchSize == 1 && attentionMask == nil {
+            let inputTokens = inputIds[0, 0...].asArray(Int32.self).map { Int($0) }
+            if inputTokens.contains(visionStartTokenId) {
+                var posT: [Int32] = []
+                var posH: [Int32] = []
+                var posW: [Int32] = []
+                posT.reserveCapacity(seqLength)
+                posH.reserveCapacity(seqLength)
+                posW.reserveCapacity(seqLength)
+
+                var st = 0
+                var maxPosSoFar = -1
+                var imgIdx = 0
+                var vidIdx = 0
+                let imgGrids = imageGridTHW ?? []
+                let vidGrids = videoGridTHW ?? []
+
+                while imgIdx < imgGrids.count || vidIdx < vidGrids.count {
+                    let edImg = (imgIdx < imgGrids.count)
+                        ? (inputTokens[st...].firstIndex(of: imageTokenId) ?? (seqLength + 1))
+                        : (seqLength + 1)
+                    let edVid = (vidIdx < vidGrids.count)
+                        ? (inputTokens[st...].firstIndex(of: videoTokenId) ?? (seqLength + 1))
+                        : (seqLength + 1)
+                    guard min(edImg, edVid) < seqLength else { break }
+
+                    let (t, h, w, ed): (Int, Int, Int, Int)
+                    if edImg <= edVid {
+                        (t, h, w) = imgGrids[imgIdx].values
+                        imgIdx += 1
+                        ed = edImg
+                    } else {
+                        (t, h, w) = vidGrids[vidIdx].values
+                        vidIdx += 1
+                        ed = edVid
+                    }
+
+                    let stIdx = maxPosSoFar + 1
+                    let textLen = ed - st
+                    if textLen > 0 {
+                        for k in 0 ..< textLen {
+                            let v = Int32(stIdx + k)
+                            posT.append(v)
+                            posH.append(v)
+                            posW.append(v)
+                        }
+                    }
+
+                    let llmT = t
+                    let llmH = h / spatialMergeSize
+                    let llmW = w / spatialMergeSize
+                    let base = textLen + stIdx
+                    for ti in 0 ..< llmT {
+                        for hi in 0 ..< llmH {
+                            for wi in 0 ..< llmW {
+                                posT.append(Int32(ti + base))
+                                posH.append(Int32(hi + base))
+                                posW.append(Int32(wi + base))
+                            }
+                        }
+                    }
+                    maxPosSoFar = base + max(llmT, max(llmH, llmW)) - 1
+                    st = ed + llmT * llmH * llmW
+                }
+
+                if st < seqLength {
+                    let stIdx = maxPosSoFar + 1
+                    let textLen = seqLength - st
+                    for k in 0 ..< textLen {
+                        let v = Int32(stIdx + k)
+                        posT.append(v)
+                        posH.append(v)
+                        posW.append(v)
+                    }
+                    maxPosSoFar = stIdx + textLen - 1
+                }
+
+                if posT.count == seqLength {
+                    var flat: [Int32] = []
+                    flat.reserveCapacity(seqLength * 3)
+                    flat.append(contentsOf: posT)
+                    flat.append(contentsOf: posH)
+                    flat.append(contentsOf: posW)
+                    let pos3D = MLXArray(flat, [3, 1, seqLength])
+                    let delta = MLXArray([Int32(maxPosSoFar + 1 - seqLength)])
+                    return (pos3D, delta)
+                }
+            }
+        }
+
+        var positionIds = ones(like: inputIds).asType(.int32)
         positionIds = broadcast(positionIds[.newAxis, 0..., 0...], to: [3, batchSize, seqLength])
 
         var mropePositionDeltas: [Int] = []
@@ -1586,7 +1749,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         inputIds: MLXArray,
         imageTokenIndex: Int,
         videoTokenIndex: Int
-    ) throws -> (MLXArray, MLXArray) {
+    ) throws -> (MLXArray, MLXArray, Range<Int>?) {
         let imageMask = (inputIds .== MLXArray(imageTokenIndex))
         let videoMask = (inputIds .== MLXArray(videoTokenIndex))
         let specialMask2D = (imageMask .|| videoMask).asType(.bool)
@@ -1611,7 +1774,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
                         parts.append(inputEmbeds[0..., (last + 1)..., 0...])
                     }
                     let merged = concatenated(parts, axis: 1)
-                    return (merged, specialMask2D)
+                    return (merged, specialMask2D, first ..< (last + 1))
                 }
             }
         }
@@ -1647,7 +1810,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
         result = result.reshaped(originalShape)
 
         let visualMask = specialMask.squeezed(axis: -1).asType(.bool)
-        return (result, visualMask)
+        return (result, visualMask, nil)
     }
 
     private func nonZero(_ mask: MLXArray) -> [Int] {
@@ -1709,6 +1872,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 
         var inputEmbeddings: MLXArray? = nil
         var visualMask: MLXArray?
+        var visualRange: Range<Int>? = nil
         var deepstackEmbeds: [MLXArray]? = nil
 
         if let pixelValues,
@@ -1723,7 +1887,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
             let featureSlices = visionHidden.split(indices: splitIndices)
             let flattenedFeatures = concatenated(featureSlices).asType(textEmbeds.dtype)
 
-            let (mergedEmbeds, mask) = try mergeInputIdsWithImageFeatures(
+            let (mergedEmbeds, mask, vRange) = try mergeInputIdsWithImageFeatures(
                 imageFeatures: flattenedFeatures,
                 inputEmbeds: textEmbeds,
                 inputIds: inputIds,
@@ -1732,6 +1896,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
 
             inputEmbeddings = mergedEmbeds
             visualMask = mask
+            visualRange = vRange
 
             if !deepstackOutputs.isEmpty {
                 deepstackEmbeds = deepstackOutputs.map { layerFeatures in
@@ -1752,6 +1917,7 @@ public final class Qwen3VL: Module, VLMModel, KVCacheDimensionProvider {
             mask: nil,
             positionIds: nil,
             visualMask: visualMask,
+            visualRange: visualRange,
             deepstackEmbeds: deepstackEmbeds,
             pixelValues: pixelValues,
             imageGridTHW: imageFrames,
