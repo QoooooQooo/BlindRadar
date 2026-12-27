@@ -27,6 +27,7 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var lastInferenceMs: Int = 0
     @Published var rollingFPS: Double = 0
     @Published var lastInputDimsText: String = ""
+    @Published var liveAvailableMemoryMB: Int = 0
     @Published var isSceneChangeNarrationEnabled: Bool = false
     @Published var isSceneMappingEnabled: Bool = false
     @Published var isAnsweringScene: Bool = false
@@ -945,14 +946,22 @@ final class BlindRadarViewModel: ObservableObject {
         }
 
         if isTurbo08 {
-            // 100% 完整全画面输入（彻底移除裁切模式，边缘物体绝不遗漏！）
+            // 100% 完整全图零裁切 + 本地魔改 mlx-swift-lm 底层 Flash Attention 零掩码 & 末 Token Logits 补丁！
+            // 补丁已将 1500全图 峰值内存砍掉 >2.2GB（1.65GB 废掩码→0MB，611MB 废 logits→0.5MB，ViT 逐层释放），
+            // 免费 3GB 账号也能直接硬跑 1500全图（仅在极端 <480MB 时保命降档）！
             projectedROI = nil
-            if availMB < 340 {
+            liveAvailableMemoryMB = availMB
+            let reqSide = searchResPreset.targetLongSide
+            if reqSide >= 1400 && availMB < 480 {
                 mlxQA.releaseMemoryCache()
-                dynamicSide = min(768, searchResPreset.targetLongSide)
-                lastDynamicResTag = "🛡️保命全图\(Int(dynamicSide))"
+                dynamicSide = 960
+                lastDynamicResTag = "🛡️极低内存960全图"
+            } else if availMB < 340 {
+                mlxQA.releaseMemoryCache()
+                dynamicSide = 512
+                lastDynamicResTag = "🛡️极低内存512全图"
             } else {
-                dynamicSide = searchResPreset.targetLongSide
+                dynamicSide = reqSide
                 lastDynamicResTag = searchResPreset.shortTitle
             }
         } else if let locked = lockedVisualTarget {
@@ -2071,6 +2080,7 @@ final class BlindRadarViewModel: ObservableObject {
             confidenceMap: packet.confidenceMap
         )
         zoneDepth = zones
+        liveAvailableMemoryMB = mlxQA.availableMemoryMB
 
         // 自动内存 & 温控保命阀：剩余内存低于 480MB 或硬件达到严重发热时，提前关闭 3D 网格线框并清理 MLX 显存缓存（给 Qwen 留足 400MB 峰值安全冗余！）
         if show3DMesh && (mlxQA.availableMemoryMB < 480 || isThermalPowerSaverActive) {

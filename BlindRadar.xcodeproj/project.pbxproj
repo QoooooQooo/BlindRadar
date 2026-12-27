@@ -225,7 +225,7 @@
 			);
 			mainGroup = 5928955287B8089ED2177128;
 			packageReferences = (
-				7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */,
+				7DD654491BF3335150254A08 /* XCLocalSwiftPackageReference "Packages/mlx-swift-lm" */,
 			);
 			productRefGroup = BF7A2D27A78D590BDEF15AF2 /* Products */;
 			projectDirPath = "";
@@ -395,26 +395,22 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCRemoteSwiftPackageReference section */
-		7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/ml-explore/mlx-swift-lm";
-			requirement = {
-				kind = exactVersion;
-				version = 2.31.3;
-			};
+/* Begin XCLocalSwiftPackageReference section */
+		7DD654491BF3335150254A08 /* XCLocalSwiftPackageReference "Packages/mlx-swift-lm" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/mlx-swift-lm;
 		};
-/* End XCRemoteSwiftPackageReference section */
+/* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
 		583ACF9E1F174A2639AB252C /* MLXLMCommon */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			package = 7DD654491BF3335150254A08 /* XCLocalSwiftPackageReference "Packages/mlx-swift-lm" */;
 			productName = MLXLMCommon;
 		};
 		F5DA05C9978B827C6E082348 /* MLXVLM */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = 7DD654491BF3335150254A08 /* XCRemoteSwiftPackageReference "mlx-swift-lm" */;
+			package = 7DD654491BF3335150254A08 /* XCLocalSwiftPackageReference "Packages/mlx-swift-lm" */;
 			productName = MLXVLM;
 		};
 /* End XCSwiftPackageProductDependency section */

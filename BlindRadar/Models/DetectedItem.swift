@@ -107,33 +107,37 @@ enum ScanTier: String, CaseIterable, Identifiable {
 
 /// 端侧实时寻物全图分辨率档位（100% 完整全画面无裁切，绝不漏掉边缘物品）
 enum SearchResolutionPreset: String, CaseIterable, Identifiable {
-    case full1500 = "1500_full"
-    case full1024 = "1024_full"
+    case full512 = "512_full"
     case full768 = "768_full"
+    case full960 = "960_full"
+    case full1500 = "1500_full"
 
     var id: String { rawValue }
 
     var shortTitle: String {
         switch self {
-        case .full1500: return "🔬1500全图"
-        case .full1024: return "📐1024全图"
+        case .full512: return "⚡512全图"
         case .full768: return "🚀768全图"
+        case .full960: return "📐960全图"
+        case .full1500: return "🔬1500全图"
         }
     }
 
     var targetLongSide: CGFloat {
         switch self {
-        case .full1500: return 1472
-        case .full1024: return 1024
+        case .full512: return 512
         case .full768: return 768
+        case .full960: return 960
+        case .full1500: return 1472
         }
     }
 
     var detailDescription: String {
         switch self {
-        case .full1500: return "1500px 完整全图（832×1472 零裁切）"
-        case .full1024: return "1024px 完整全图（576×1024 零裁切）"
-        case .full768: return "768px 完整全图（448×768 零裁切）"
+        case .full512: return "512px 极速全图（288×512，3GB 免费账号最稳最快）"
+        case .full768: return "768px 高清全图（448×768，默认防闪退且 >1 FPS）"
+        case .full960: return "960px 超清全图（544×960，3GB 免费账号物理极限）"
+        case .full1500: return "1500px 极限全图（832×1472，需付费解锁 6GB+ 内存，不足自动保命降档）"
         }
     }
 }

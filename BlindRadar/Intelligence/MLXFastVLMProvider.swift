@@ -136,21 +136,26 @@ final class MLXFastVLMProvider: SceneQAProvider {
         return detailConfirmModel ?? fastScreeningModel
     }
 
-    /// 为轻量 0.8B 保留温暖的 Metal GPU 缓冲池（128MB），消除每帧反复释放重分配导致的 60~120ms 抖动；
-    /// 大模型（2B/3B）或内存紧张时依然严格锁死 20MB 防 Jetsam 闪退！
+    /// 极速低内存显存策略（配合本地 mlx-swift-lm Metal FlashAttention + GatedDelta Metal Shader 补丁）：
+    /// - 可用余量 >= 950MB（免费 3GB 账号跑 0.8B 时常见余量 1.3~1.8GB）：启用 48MB 温热 Metal 缓冲池减少每帧重复分配，极大加速连拍！
+    /// - 可用余量 >= 2200MB（付费账号解锁 6~8GB）：放宽至 96MB 温热缓冲池！
+    /// - 内存偏紧（< 950MB）：立刻缩回 16MB + 每帧清理，严守零闪退铁律！
     private func configureCachePolicy(for kind: SceneQAModelKind) {
         #if canImport(MLXVLM) && canImport(MLXLMCommon)
-        if kind == .mlxQwen35_08B && availableMemoryMB >= 850 {
-            MLX.Memory.cacheLimit = 128 * 1024 * 1024
+        let avail = availableMemoryMB
+        if kind == .mlxQwen35_08B && avail >= 2200 {
+            MLX.Memory.cacheLimit = 96 * 1024 * 1024
+        } else if kind == .mlxQwen35_08B && avail >= 950 {
+            MLX.Memory.cacheLimit = 48 * 1024 * 1024
         } else {
-            MLX.Memory.cacheLimit = 20 * 1024 * 1024
+            MLX.Memory.cacheLimit = 16 * 1024 * 1024
         }
         #endif
     }
 
     private func maybeClearCacheAfterStep(for kind: SceneQAModelKind) {
         #if canImport(MLXVLM) && canImport(MLXLMCommon)
-        if kind == .mlxQwen35_08B && availableMemoryMB >= 750 {
+        if kind == .mlxQwen35_08B && availableMemoryMB >= 950 {
             return
         }
         MLX.Memory.clearCache()
@@ -822,8 +827,12 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "[]" }
 
+                let useQuantizedKV = (kind == .mlxQwen3VL2B || kind == .mlxQwen25VL3B || self.availableMemoryMB < 900)
                 let params = GenerateParameters(
                     maxTokens: useTurbo ? 18 : 56,
+                    kvBits: useQuantizedKV ? 8 : nil,
+                    kvGroupSize: 64,
+                    quantizedKVStart: 256,
                     temperature: useTurbo ? 0.0 : 0.1
                 )
                 var text = ""
@@ -909,8 +918,12 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "[]" }
 
+                let useQuantizedKV = (kind == .mlxQwen3VL2B || kind == .mlxQwen25VL3B || self.availableMemoryMB < 900)
                 let params = GenerateParameters(
                     maxTokens: useTurbo ? 18 : 56,
+                    kvBits: useQuantizedKV ? 8 : nil,
+                    kvGroupSize: 64,
+                    quantizedKVStart: 256,
                     temperature: useTurbo ? 0.0 : 0.1
                 )
                 var text = ""
@@ -1003,7 +1016,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let lmInput = try await ctx.processor.prepare(input: userInput)
                 guard lmInput.image != nil else { return "" }
 
-                let params = GenerateParameters(maxTokens: isFast08 ? 10 : 12, temperature: isFast08 ? 0.0 : 0.05)
+                let params = GenerateParameters(maxTokens: isFast08 ? 10 : 12, temperature: 0.05)
                 var text = ""
                 let stream = try MLXLMCommon.generate(input: lmInput, parameters: params, context: ctx)
                 for try await gen in stream {

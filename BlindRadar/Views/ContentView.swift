@@ -179,10 +179,8 @@ struct ContentView: View {
             } else {
                 VStack(spacing: 5) {
                     topStatusBar
+                    livePerformanceFPSBar
                     vlmSwitcherBar
-                    if vm.activeSearchTarget != nil || vm.lastInferenceMs > 0 {
-                        livePerformanceFPSBar
-                    }
                     if vm.showARAnchors || vm.isSceneMappingEnabled || vm.activeSearchTarget != nil || vm.isRecordingDataset {
                         camera3DCoordinateHUD
                     }
@@ -421,12 +419,12 @@ struct ContentView: View {
     // MARK: - 独立全宽大号实时 FPS / 毫秒耗时 / 像素尺寸仪表条（绝不被顶部按钮挤压遮挡！）
 
     private var livePerformanceFPSBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if vm.lastInferenceMs > 0 {
                 Text(String(format: "⚡ %.2f FPS", vm.rollingFPS))
                     .font(.system(size: 16, weight: .heavy, design: .monospaced))
                     .foregroundColor(vm.rollingFPS >= 1.0 ? .green : .yellow)
-                Text("\(vm.lastInferenceMs) ms")
+                Text("\(vm.lastInferenceMs)ms")
                     .font(.system(size: 14, weight: .bold, design: .monospaced))
                     .foregroundColor(.cyan)
                 if !vm.lastInputDimsText.isEmpty {
@@ -434,15 +432,27 @@ struct ContentView: View {
                         .font(.system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundColor(.white)
                 }
-            } else {
+            } else if vm.activeSearchTarget != nil {
                 ProgressView()
                     .scaleEffect(0.75)
                     .tint(.yellow)
-                Text("正在等待首帧测速（\(vm.selectedQAModel.shortTitle) · \(vm.searchResPreset.shortTitle)）")
-                    .font(.system(size: 12, weight: .bold))
+                Text("测速中 \(vm.lastDynamicResTag)")
+                    .font(.system(size: 13, weight: .bold, design: .monospaced))
                     .foregroundColor(.yellow)
+            } else {
+                Text("⚡ -- FPS")
+                    .font(.system(size: 15, weight: .heavy, design: .monospaced))
+                    .foregroundColor(.gray)
+                Text(vm.searchResPreset.shortTitle)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(.orange)
             }
             Spacer(minLength: 4)
+            if vm.liveAvailableMemoryMB > 0 {
+                Text("余\(vm.liveAvailableMemoryMB)M")
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                    .foregroundColor(vm.liveAvailableMemoryMB < 800 ? .red : .mint)
+            }
             Text(vm.selectedQAModel.shortTitle)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.black)
@@ -453,10 +463,10 @@ struct ContentView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(Color.black.opacity(0.84))
+        .background(Color.black.opacity(0.88))
         .overlay(
             RoundedRectangle(cornerRadius: 9)
-                .stroke(vm.rollingFPS >= 1.0 ? Color.green.opacity(0.85) : Color.yellow.opacity(0.75), lineWidth: 1.3)
+                .stroke(vm.lastInferenceMs > 0 ? (vm.rollingFPS >= 1.0 ? Color.green : Color.yellow) : Color.cyan.opacity(0.65), lineWidth: 1.4)
         )
         .cornerRadius(9)
     }
