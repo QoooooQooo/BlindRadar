@@ -16,6 +16,7 @@
 		F60718293A4B5C6D7E8F90A1 /* DatasetRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0718293A4B5C6D7E8F90A1B2 /* DatasetRecorder.swift */; };
 		B2C3D4E5F60718293A4B5C6D /* SpatialMemoryBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */; };
 		702CB1433F11C7D84EAAD3B2 /* MLXFastVLMProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */; };
+		99AA11BB22CC33DD44EE55FF /* OWLv2CoreMLDetector.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA11BB22CC33DD44EE55FF66 /* OWLv2CoreMLDetector.swift */; };
 		C3D4E5F60718293A4B5C6D7E /* SpatialRadarMinimapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C4B5A60718293A4B5C6D7F /* SpatialRadarMinimapView.swift */; };
 		A1B2C3D4E5F60718293A4B5C /* TargetLockOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1E2D3C4B5A60718293A4B5D /* TargetLockOverlayView.swift */; };
 		75628E832B173A79A78C0748 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41D103445FE21E8FBB0D7ACE /* ContentView.swift */; };
@@ -54,6 +55,7 @@
 		85A6D51F79DB3A241DBEE71C /* DetectedItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DetectedItem.swift; sourceTree = "<group>"; };
 		E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpatialMemoryBuffer.swift; sourceTree = "<group>"; };
 		88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MLXFastVLMProvider.swift; sourceTree = "<group>"; };
+		AA11BB22CC33DD44EE55FF66 /* OWLv2CoreMLDetector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OWLv2CoreMLDetector.swift; sourceTree = "<group>"; };
 		8E19C52E8C473A988236F285 /* CloudVLMProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudVLMProvider.swift; sourceTree = "<group>"; };
 		90D2D27D66EC54ED15CE1311 /* BlindRadar.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = BlindRadar.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		9ADA59D4E27E4F54A1E7E30F /* BlindRadarApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlindRadarApp.swift; sourceTree = "<group>"; };
@@ -170,6 +172,7 @@
 				44C2858AD6FD5D63591A99F9 /* SceneQAProvider.swift */,
 				E2D3C4B5A60718293A4B5C6E /* SpatialMemoryBuffer.swift */,
 				88A9D0679344AE55B0262AE8 /* MLXFastVLMProvider.swift */,
+				AA11BB22CC33DD44EE55FF66 /* OWLv2CoreMLDetector.swift */,
 				8E19C52E8C473A988236F285 /* CloudVLMProvider.swift */,
 			);
 			path = Intelligence;
@@ -263,6 +266,7 @@
 				A609F2B350DA9EE7ABB23AFA /* SceneQAProvider.swift in Sources */,
 				B2C3D4E5F60718293A4B5C6D /* SpatialMemoryBuffer.swift in Sources */,
 				702CB1433F11C7D84EAAD3B2 /* MLXFastVLMProvider.swift in Sources */,
+				99AA11BB22CC33DD44EE55FF /* OWLv2CoreMLDetector.swift in Sources */,
 				EAD06F648E075818335B3DB0 /* CloudVLMProvider.swift in Sources */,
 				899BDCA5DD5133D66F0B5648 /* SpeechFeedbackEngine.swift in Sources */,
 				ED63720BE6EFC9496C077CCB /* VoiceCommandEngine.swift in Sources */,

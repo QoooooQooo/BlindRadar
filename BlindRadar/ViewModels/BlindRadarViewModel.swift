@@ -28,6 +28,10 @@ final class BlindRadarViewModel: ObservableObject {
     @Published var rollingFPS: Double = 0
     @Published var lastInputDimsText: String = ""
     @Published var liveAvailableMemoryMB: Int = 0
+    /// 纯 Vision Transformer 开放词表检测引擎（Google OWL-ViT v2 CoreML ANE）：零 YOLO、零自回归，与 Qwen3.5 共存随时切换！
+    @Published var isOWLv2Ready: Bool = false
+    @Published var owlv2StatusText: String = "未安装 OWL-v2"
+    @Published var useOWLv2FastDetector: Bool = true
     @Published var isSceneChangeNarrationEnabled: Bool = false
     @Published var isSceneMappingEnabled: Bool = false
     @Published var isAnsweringScene: Bool = false
@@ -114,6 +118,7 @@ final class BlindRadarViewModel: ObservableObject {
     private let voiceEngine = VoiceCommandEngine()
     private let volumeController = VolumeButtonController()
     private let mlxQA = MLXFastVLMProvider()
+    private let owlv2Detector = OWLv2CoreMLDetector()
     private let cloudQA = CloudVLMProvider()
     private let spatialMemory = SpatialMemoryBuffer()
     private let datasetRecorder = DatasetRecorder()
@@ -214,6 +219,17 @@ final class BlindRadarViewModel: ObservableObject {
     init() {
         self.hasLiDAR = cameraEngine.isLiDARSupported
         self.vlmStates = mlxQA.modelStates
+        self.isOWLv2Ready = owlv2Detector.isReady
+        self.owlv2StatusText = owlv2Detector.statusDescription
+        owlv2Detector.onReadyStateChanged = { [weak self] ready, desc in
+            Task { @MainActor in
+                self?.isOWLv2Ready = ready
+                self?.owlv2StatusText = desc
+                if ready {
+                    self?.assistantMessage = "🦉 OWL-v2 纯视觉 Transformer 已就绪（与 \(self?.selectedQAModel.shortTitle ?? "Qwen") 并行共存）"
+                }
+            }
+        }
         RadarGuidanceEngine.useClockFaceGuidance = self.useClockFaceGuidance
         speechEngine.speechRate = self.speechRate
         setupBindings()
@@ -378,6 +394,21 @@ final class BlindRadarViewModel: ObservableObject {
         searchResPreset = all[(idx + 1) % all.count]
         radarEngine.playSwitchCue()
         assistantMessage = "📐 已切寻物分辨率：\(searchResPreset.detailDescription)"
+    }
+
+    func toggleOWLv2FastDetector() {
+        guard isOWLv2Ready else {
+            owlv2Detector.loadIfAvailableAsync()
+            assistantMessage = "⚠️ OWL-v2 模型尚未就绪（\(owlv2StatusText)），继续使用 \(selectedQAModel.shortTitle)"
+            return
+        }
+        useOWLv2FastDetector.toggle()
+        rollingFPS = 0
+        lastInferenceMs = 0
+        radarEngine.playSwitchCue()
+        assistantMessage = useOWLv2FastDetector
+            ? "🦉 已开启 OWL-v2 纯视觉 Transformer 寻物（CoreML ANE 零自回归，Qwen 保留用于读字/问答）"
+            : "🧠 已切回 \(selectedQAModel.shortTitle) 全图寻物（方便同机对比 FPS 与准度）"
     }
 
     func selectOrLoadVLM(_ kind: SceneQAModelKind) {
@@ -825,7 +856,7 @@ final class BlindRadarViewModel: ObservableObject {
         liveLoopTask?.cancel()
         liveLoopTask = Task { [weak self] in
             while let self = self, (self.isSceneChangeNarrationEnabled || self.activeSearchTarget != nil || self.isSceneMappingEnabled), !Task.isCancelled {
-                if !self.hasAnyModelReady {
+                if !self.hasAnyModelReady && !(self.useOWLv2FastDetector && self.isOWLv2Ready && self.activeSearchTarget != nil) {
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     continue
                 }
@@ -844,8 +875,8 @@ final class BlindRadarViewModel: ObservableObject {
                     try? await Task.sleep(nanoseconds: mapSleep)
                 } else if let target = self.activeSearchTarget {
                     await self.runGroundingAndVerifyStep(target: target, packet: packet)
-                    // 0.8B 极速满帧直驱：砍掉此前 600ms 人为休眠，让 GPU 背靠背满速冲击 1+ FPS！
-                    let isTurbo08 = (self.selectedQAModel == .mlxQwen35_08B)
+                    // 0.8B / OWL-v2 极速满帧直驱：砍掉此前 600ms 人为休眠，让 GPU/ANE 背靠背满速冲击高 FPS！
+                    let isTurbo08 = (self.selectedQAModel == .mlxQwen35_08B) || (self.useOWLv2FastDetector && self.isOWLv2Ready)
                     let sleepNs: UInt64
                     if self.lockedVisualTarget != nil {
                         sleepNs = isTurbo08
@@ -876,7 +907,8 @@ final class BlindRadarViewModel: ObservableObject {
         // 彻底跳过 GPU 推理，静默待机等你真正转动镜头再瞬时唤醒！
         let fwdNow = Self.forwardVector(from: packet.cameraTransform)
         let posNow = SIMD3<Float>(packet.cameraTransform.columns.3.x, packet.cameraTransform.columns.3.y, packet.cameraTransform.columns.3.z)
-        let isTurbo08 = (selectedQAModel == .mlxQwen35_08B)
+        let isUsingOWLv2 = useOWLv2FastDetector && isOWLv2Ready && owlv2Detector.supports(target: target)
+        let isTurbo08 = (selectedQAModel == .mlxQwen35_08B) || isUsingOWLv2
         if !isTurbo08,
            lockedVisualTarget == nil,
            guidedAnchorObject == nil,
@@ -1016,7 +1048,24 @@ final class BlindRadarViewModel: ObservableObject {
 
         isAnsweringScene = true
         var groundRes: MLXFastVLMProvider.GroundedTargetResult?
-        if let roi = projectedROI {
+        var owlDirectHighConf = false
+        if isUsingOWLv2 {
+            liveAvailableMemoryMB = availMB
+            lastDynamicResTag = "🦉OWL-v2·960²全图"
+            if let owlHit = await owlv2Detector.detectTarget(target: target, pixelBuffer: packet.pixelBuffer) {
+                let isHit = owlHit.score > 0 && owlHit.normalizedRect.width > 0
+                owlDirectHighConf = isHit && (owlHit.score >= 0.22)
+                groundRes = MLXFastVLMProvider.GroundedTargetResult(
+                    found: isHit,
+                    normalizedRect: isHit ? owlHit.normalizedRect : nil,
+                    label: owlHit.label,
+                    rawOutput: String(format: "owl_score=%.2f neg=%.2f obj=%.2f", owlHit.score, owlHit.hardNegScore, owlHit.objectnessScore),
+                    latencyMs: owlHit.latencyMs,
+                    modelTag: "🦉OWL-v2",
+                    inputSizeDesc: owlHit.inputSizeDesc
+                )
+            }
+        } else if let roi = projectedROI {
             groundRes = await mlxQA.groundTargetInRegion(
                 target: target,
                 regionRect: roi,
@@ -1328,7 +1377,7 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }()
 
-        if lockedVisualTarget == nil && !isKnownMappedMatch {
+        if lockedVisualTarget == nil && !isKnownMappedMatch && !owlDirectHighConf {
             if isTurbo08 {
                 // 0.8B 极速通道：0ms 停顿，直接送 256px / 10tok 极速核对（~120ms），冲刺 1+ FPS！
                 assistantMessage = "⚡ [\(res.latencyMs)ms] 疑似命中「\(target)」，极速核对中..."
@@ -2381,7 +2430,7 @@ final class BlindRadarViewModel: ObservableObject {
             }
 
         case .findObject(let targetName):
-            guard ensureAnyVLMReadyOrPrompt() else { return }
+            guard (useOWLv2FastDetector && isOWLv2Ready && owlv2Detector.supports(target: targetName)) || ensureAnyVLMReadyOrPrompt() else { return }
             let wasMapping = isSceneMappingEnabled
             if wasMapping {
                 isSceneMappingEnabled = false

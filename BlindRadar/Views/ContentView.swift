@@ -453,12 +453,12 @@ struct ContentView: View {
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundColor(vm.liveAvailableMemoryMB < 800 ? .red : .mint)
             }
-            Text(vm.selectedQAModel.shortTitle)
+            Text((vm.useOWLv2FastDetector && vm.isOWLv2Ready) ? "🦉OWL-v2" : vm.selectedQAModel.shortTitle)
                 .font(.system(size: 11, weight: .bold))
                 .foregroundColor(.black)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Color.cyan)
+                .background((vm.useOWLv2FastDetector && vm.isOWLv2Ready) ? Color.green : Color.cyan)
                 .cornerRadius(5)
         }
         .padding(.horizontal, 10)
@@ -606,6 +606,19 @@ struct ContentView: View {
     private var vlmSwitcherBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
+                Button {
+                    vm.toggleOWLv2FastDetector()
+                } label: {
+                    Text(vm.isOWLv2Ready ? (vm.useOWLv2FastDetector ? "🦉OWL-v2·开" : "🦉OWL-v2·关") : "🦉OWL未装")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor((vm.isOWLv2Ready && vm.useOWLv2FastDetector) ? .black : .white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background((vm.isOWLv2Ready && vm.useOWLv2FastDetector) ? Color.green : Color.purple.opacity(0.80))
+                        .cornerRadius(8)
+                }
+                .accessibilityLabel(vm.useOWLv2FastDetector ? "当前使用 OWL-v2 纯视觉极速寻物，轻点切回 Qwen 对比" : "轻点开启 OWL-v2 纯视觉极速寻物")
+
                 Button {
                     vm.cycleSearchResPreset()
                 } label: {
