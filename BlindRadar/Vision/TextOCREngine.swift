@@ -8,12 +8,12 @@ final class TextOCREngine {
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     func recognizeText(in pixelBuffer: CVPixelBuffer) async -> [String] {
-        // 先同步快照为独立 CGImage（并限制最大边 1280px，大幅降低 Vision 峰值显存防 Jetsam 闪退）
+        // 先同步快照为独立 CGImage（1440px 兼顾户外招牌/车牌/门牌清晰度与低显存防 Jetsam 闪退）
         let snapshot: CGImage? = autoreleasepool {
             var ci = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
             let longSide = max(ci.extent.width, ci.extent.height)
-            if longSide > 1280 {
-                let scale = 1280.0 / longSide
+            if longSide > 1440 {
+                let scale = 1440.0 / longSide
                 ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
             return ciContext.createCGImage(ci, from: ci.extent.integral)

@@ -360,7 +360,7 @@ final class OWLv2CoreMLDetector {
             }
 
             let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
-            let dims = "960²全图·ANE"
+            let dims = "\(inputSize)²全图·ANE"
             guard bestIdx >= 0 else {
                 // 返回一个未命中占位信息供上层记录真实帧率与耗时！
                 return DetectionHit(

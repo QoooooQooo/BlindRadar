@@ -1870,10 +1870,12 @@ final class BlindRadarViewModel: ObservableObject {
             if angleDeg < 35.0 { return }
         }
         lastSceneAnnouncedForward = fwd
+        // 换视角自动播报也接入 50ms 苹果原生高清 OCR，户外转身自动抓路牌/店名/门牌/电梯楼层！
+        let quickOCR = await ocrEngine.recognizeText(in: packet.pixelBuffer)
         await runVLMOnce(
-            question: "简短说明正前方和左右最关键的物体与距离。",
+            question: "只报前方通行障碍（台阶/车辆/柱子/栏杆/行人/是否畅通）与关键标识牌文字（店名/路牌/门牌/电梯楼层），严禁描述路面或墙面材质。",
             searchTarget: nil,
-            ocrLines: [],
+            ocrLines: quickOCR,
             packet: packet,
             isBackgroundLoop: true
         )
@@ -1998,7 +2000,7 @@ final class BlindRadarViewModel: ObservableObject {
     }
 
     func describeCurrentScene() {
-        handleIntent(.lookAt(question: "用一句简短中文说出眼前最关键的日常物体、材质区别和方位距离。"))
+        handleIntent(.lookAt(question: "优先报前方有没有障碍（台阶、车辆、柱子、行人或是否畅通），再提取关键文字标识（店名、路牌、门牌、电梯楼层、车牌），不要描述路面或墙面材质。"))
     }
 
     func readVisibleText() {
@@ -2612,10 +2614,13 @@ final class BlindRadarViewModel: ObservableObject {
                     self.speechEngine.speak("摄像头还没准备好。", interrupt: true)
                     return
                 }
+                // 关键修复：所有户外/室内看图提问（如“这什么餐厅”“这是什么”“看前面”）自动先跑 ~50ms 苹果原生高清 OCR，
+                // 直接提取招牌/店名/路牌/门牌/电梯楼层/车牌文字喂给大模型，彻底杜绝看不清字就瞎聊路面材质！
+                let detectedOCR = await self.ocrEngine.recognizeText(in: packet.pixelBuffer)
                 await self.runVLMOnce(
                     question: question,
                     searchTarget: nil,
-                    ocrLines: [],
+                    ocrLines: detectedOCR,
                     packet: packet,
                     isBackgroundLoop: false
                 )
@@ -2689,9 +2694,26 @@ final class BlindRadarViewModel: ObservableObject {
         )
 
         assistantMessage = answer
-        // 把单次识图/问答的摘要同步记到 2 分钟时空缓存，以后一问就能秒答！
+        // 把单次识图/问答的摘要同步记到 2 分钟时空缓存，并写入 DebugLogs 以便随时拉取户外实测数据与截帧复盘！
         let cleanForMem = answer.replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
         spatialMemory.attachSummaryToLatestKeyframe(cleanForMem)
+        if !isBackgroundLoop || !ocrLines.isEmpty {
+            let qaImg = ScanDebugLogger.shared.saveAnnotatedSnapshot(
+                pixelBuffer: packet.pixelBuffer,
+                boxes: [],
+                tag: isBackgroundLoop ? "scene_auto" : "scene_qa"
+            )
+            ScanDebugLogger.shared.logEvent(type: "scene_qa_result", details: [
+                "question": question,
+                "ocrLines": Array(ocrLines.prefix(15)),
+                "answer": cleanForMem,
+                "centerDistM": zoneDepth.centerMeters.map { Double($0) } ?? -1,
+                "leftDistM": zoneDepth.leftMeters.map { Double($0) } ?? -1,
+                "rightDistM": zoneDepth.rightMeters.map { Double($0) } ?? -1,
+                "isBackgroundLoop": isBackgroundLoop,
+                "imageFile": qaImg
+            ])
+        }
         syncMemoryHUD()
 
         if firstClause && !isListening {

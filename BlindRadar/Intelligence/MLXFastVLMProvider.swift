@@ -1561,6 +1561,10 @@ final class MLXFastVLMProvider: SceneQAProvider {
         let q = context.question
         let isSocketQuery = q.contains("插座") || q.contains("插口") || q.contains("插孔") || q.contains("插头")
             || (context.searchTarget?.contains("插座") == true)
+        let isSignageQuery = q.contains("餐厅") || q.contains("店") || q.contains("招牌") || q.contains("牌")
+            || q.contains("门牌") || q.contains("路牌") || q.contains("车牌") || q.contains("牌照")
+            || q.contains("电梯") || q.contains("楼层") || q.contains("几楼") || q.contains("几层")
+            || q.contains("出口") || q.contains("入口") || q.contains("站")
         let isSafetyCritical = q.contains("药") || q.contains("保质期") || q.contains("剂量") || q.contains("过马路") || q.contains("红绿灯")
 
         let prompt: String
@@ -1572,18 +1576,24 @@ final class MLXFastVLMProvider: SceneQAProvider {
             } else {
                 prompt = "盲人极简指令（12字内，禁废话、禁重复）：只报「\(target)」方位（前方/向左/向右/脚下）和距离。\(lidarHint)"
             }
+        } else if !ocrHint.isEmpty && isSignageQuery {
+            maxTokens = 65
+            prompt = "盲人标识读取助手（30字内，禁废话、禁描述路面或墙面材质）。结合\(ocrHint)直接报出招牌店名、路牌、门牌、电梯楼层或车牌等关键标识，看不清直说。\(lidarHint) 问题：\(q)"
         } else if !ocrHint.isEmpty {
-            maxTokens = 70
-            prompt = "盲人阅读助手。\(ocrHint)用一句简短中文（35字内，不重复）念出品名和关键信息，看不清不编造。问题：\(q)"
+            maxTokens = 72
+            prompt = "盲人出行与标识助手（35字内，禁废话、严禁描述路面/地板/墙面材质）。先提取关键信息：1.前方有无障碍（台阶/车辆/柱子/栏杆/行人/门）及距离；2.结合\(ocrHint)念出招牌/店名/门牌/路牌/电梯楼层/品名。\(lidarHint) 问题：\(q)"
+        } else if isSignageQuery {
+            maxTokens = 55
+            prompt = "盲人标识读取助手（25字内，禁废话、严禁描述路面或建筑材质）。直接说出画面里的店名、招牌、路牌、门牌、电梯楼层或车牌；没有清晰文字请直说没看到标识，不要瞎编。\(lidarHint) 问题：\(q)"
         } else if isSocketQuery {
             maxTokens = 45
             prompt = "盲人极简指令（25字内，禁废话）：只报插座方位距离、几孔及是否已插。\(lidarHint)问题：\(q)"
         } else if isSafetyCritical {
             maxTokens = 55
-            prompt = "盲人视觉助手（30字内，禁废话），看不清请直说。\(lidarHint)问题：\(q)"
+            prompt = "盲人安全视觉助手（30字内，禁废话、禁描述无关材质），看不清请直说。\(lidarHint)问题：\(q)"
         } else {
-            maxTokens = 48
-            prompt = "盲人极简指令（25字内，禁废话、禁重复）：只报眼前最关键物体的方位（前方/向左/向右/脚下）和距离。\(lidarHint)问题：\(q)"
+            maxTokens = 50
+            prompt = "盲人出行避障助手（28字内，禁废话、严禁描述路面/地板/墙面材质与装饰）。只报：1.前方有没有障碍（台阶/坡道/车辆/柱子/栏杆/行人/门/畅通）及方位距离；2.关键目标或标识牌。\(lidarHint) 问题：\(q)"
         }
 
         defer {
