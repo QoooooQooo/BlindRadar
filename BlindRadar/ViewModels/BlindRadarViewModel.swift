@@ -280,9 +280,7 @@ final class BlindRadarViewModel: ObservableObject {
         cameraEngine.start()
         radarEngine.start()
         syncMemoryHUD()
-        if cameraEngine.loadedPersistedWorldMap && (!rememberedAnchors.isEmpty || !captionCards.isEmpty) {
-            roomMapStatusBadge = "💾 持久空间已载入（\(captionCards.count)视角文字/\(rememberedAnchors.count)锚·慢扫自动对齐）"
-        }
+        roomMapStatusBadge = nil
         if isVolumeKeyBlindControlEnabled {
             volumeController.start()
         }
@@ -955,40 +953,8 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }
 
-        // 【任意站位 3D 瞄准门控 + Khronos 轻量级 LiDAR 射线遮挡预检（< 0.05ms，零 GPU 耗电！）】：
-        // 严格按用户当前所处任意空间坐标到【目标子区深度挂钩 3D 坐标】的真实三维水平角 + 三维仰角判断是否已对准，
-        // 没对准之前绝不浪费 GPU 扫描；对准但前方被近处物体挡住视线时直接提醒侧身，绝不误删锚点！
-        if let guided = guidedAnchorObject, lockedVisualTarget == nil {
-            let bearing = ARCameraEngine.relative3DBearing(
-                from: packet.cameraTransform,
-                to: guided.worldPosition
-            )
-            let angleDeg = bearing.yawDeg
-            let expectedDist = bearing.distance3D
-            let pitchMisaligned = abs(bearing.pitchErrDeg) > 24.0
-            if abs(angleDeg) > 34.0 || pitchMisaligned {
-                lastDynamicResTag = abs(angleDeg) > 34.0 ? "🧭 请先水平对准区域" : "📐 请调整抬头/压低"
-                return
-            }
-            if abs(angleDeg) <= 22.0,
-               let liveFront = zoneDepth.centerMeters,
-               expectedDist >= 1.15,
-               liveFront < expectedDist - 0.55 {
-                lastDynamicResTag = "🚧 射线遮挡省电跳过"
-                let now = Date()
-                if now.timeIntervalSince(lastOcclusionHintTime) >= 5.0 && !speechEngine.isSpeaking {
-                    lastOcclusionHintTime = now
-                    assistantMessage = "🚧 前方 \(String(format: "%.1f", liveFront))m 有物体挡住「\(target)」方向（目标约 \(String(format: "%.1f", expectedDist))m），请微侧一步"
-                    speechEngine.speak("前方有遮挡，请稍微侧身一步。", interrupt: false)
-                }
-                return
-            }
-        }
-
-        // 【双速 + 3D 投影定向局部放大（低分耗时 ~0.35s，换等效 1400px 清晰度！）】：
-        // 核心破局：当已知目标的 3D 坐标（建图定位过的远处鞋子）或已锁定远距目标时，
-        // 不把整张广角图压成 320px（把鞋子压成 10 像素看不见！），而是 0.001ms 把 3D 坐标投回 1080×1920 画面，
-        // 只裁出目标周围一小块 ROI 按 384~448px 极速推理——速度还是低分的 0.35 秒，清晰度却是等效 1400px！
+        // 实时视觉优先铁律（4+ FPS OWL-v2 时代）：
+        // 绝不用历史 ARKit 锚点拦截当前镜头视觉检测！只要当前镜头看到真实目标，立刻锁定并覆盖一切旧坐标。
         let fwd = fwdNow
         let angleSinceLastHD: Float
         if let prevHD = lastHDScanForward {
@@ -1084,7 +1050,7 @@ final class BlindRadarViewModel: ObservableObject {
         var owlDirectHighConf = false
         if isUsingOWLv2 {
             liveAvailableMemoryMB = availMB
-            lastDynamicResTag = "🦉OWL-v2·960²全图"
+            lastDynamicResTag = "🦉OWL-v2·实时全图"
             if let owlHit = await owlv2Detector.detectTarget(target: target, pixelBuffer: packet.pixelBuffer) {
                 let isHit = owlHit.score > 0 && owlHit.normalizedRect.width > 0
                 owlDirectHighConf = isHit && (owlHit.score >= 0.22)
@@ -2086,8 +2052,8 @@ final class BlindRadarViewModel: ObservableObject {
             let lines = await self.ocrEngine.recognizeText(in: livePacket.pixelBuffer)
 
             if self.ensureAnyVLMReadyOrPrompt() {
-                let q = subject.map { "精准识别这个「\($0)」的具体品类/型号特征，并读出关键文字。" }
-                    ?? "精准识别画面中央物品的具体细分品类与外观特征（如空调遥控器/电视遥控器/电动剃须刀/保温杯/塑料杯），若有包装或标签文字请一并念出。"
+                let q = subject.map { "用一句简洁口语说明这个「\($0)」的具体品牌、品类和关键信息。" }
+                    ?? "这是什么具体物品？若是食品药品包装请直接念品牌品名和关键净含量；若是遥控器或日用品只需说品牌品类与关键外观，不要提无标签。"
                 await self.runVLMOnce(
                     question: q,
                     searchTarget: nil,
@@ -2177,37 +2143,19 @@ final class BlindRadarViewModel: ObservableObject {
         cameraEngine.onTrackingStatusChanged = { [weak self] mappingStatus, trackingState in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                // 空间文字建图期间实时反馈 ARKit 尺度校准状态（提醒用户原地转圈时先挪动半步建立基线，防走动变形！）
                 if self.isSceneMappingEnabled {
                     self.roomMapStatusBadge = self.cameraEngine.mappingScaleStatusText
                 }
-                if self.cameraEngine.loadedPersistedWorldMap,
-                   !self.hasAnnouncedRelocalizedMap,
-                   case .normal = trackingState,
-                   (mappingStatus == .mapped || mappingStatus == .extending) {
-                    self.hasAnnouncedRelocalizedMap = true
-                    self.spatialMemory.syncPositionsFromARSession(self.cameraEngine.currentAnchorPositions())
-                    // 补挂尚未在 ARSession 里的原生 ARAnchor，确保所有持久化区域卡和物品都由 60FPS 原生 ARAnchor 驱动
-                    let activeIDs = self.cameraEngine.activeAnchorIDs()
-                    for card in self.spatialMemory.allCaptionCardsSnapshot() {
-                        if card.arAnchorID == nil || !activeIDs.contains(card.arAnchorID!) {
-                            let newARID = self.cameraEngine.addWorldAnchor(at: card.anchorPosition, objectID: card.id, name: card.zoneTitle)
-                            self.spatialMemory.attachARAnchorIDToCaptionCard(newARID, cardID: card.id)
-                        }
-                    }
-                    for obj in self.spatialMemory.allRememberedObjectsSnapshot() {
-                        if obj.arAnchorID == nil || !activeIDs.contains(obj.arAnchorID!) {
-                            let newARID = self.cameraEngine.addWorldAnchor(at: obj.worldPosition, objectID: obj.id, name: obj.detailLabel)
-                            self.spatialMemory.attachARAnchorID(newARID, toObjectID: obj.id)
-                        }
-                    }
-                    self.syncMemoryHUD()
-                    let cnt = self.rememberedAnchors.count
-                    self.roomMapStatusBadge = "✅ 持久空间已自动对齐（\(self.captionCards.count)区域/\(cnt)锚可用）"
-                    if cnt > 0 || !self.captionCards.isEmpty {
-                        self.radarEngine.playLockChime()
-                        self.assistantMessage = "✅ 已自动对齐同一空间，\(self.captionCards.count) 个空间文字区域可直接搜寻！"
-                    }
+                // 盲人安全防漂移铁律：一旦 ARKit 追踪中断、重定位或过快晃动（如走进另一个房间、遮挡镜头、切换场景），
+                // 立刻清空短时 3D 坐标锚点，绝不拿跨房间漂移坐标误导盲人！
+                switch trackingState {
+                case .notAvailable, .limited(.relocalizing), .limited(.initializing):
+                    self.guidedAnchorObject = nil
+                    self.anchorGuidanceBanner = nil
+                    self.lastTargetWorldPos = nil
+                    self.lastTargetSeenTime = .distantPast
+                default:
+                    break
                 }
             }
         }
@@ -2371,14 +2319,14 @@ final class BlindRadarViewModel: ObservableObject {
             rememberedAnchors = spatialMemory.allRememberedObjectsSnapshot()
         }
 
-        // 4Hz 零延迟 ARKit 3D 防错过监测（仅在当前未锁定目标框、且刚刚走过旧锚点时触发）
+        // 4Hz 零延迟 ARKit 瞬时防错过监测（严格限【本次寻物 12 秒内刚刚亲眼锁定过】且【同房间未断追踪】的瞬时位置！）
         if let target = activeSearchTarget,
            lockedVisualTarget == nil,
            let anchor = lastTargetWorldPos,
            !isListening,
-           Date().timeIntervalSince(lastTargetSeenTime) <= 18.0 {
-            let (angleDeg, _) = ARCameraEngine.relativeBearingAndDistance(from: packet.cameraTransform, to: anchor)
-            if abs(angleDeg) >= 70 {
+           Date().timeIntervalSince(lastTargetSeenTime) <= 12.0 {
+            let (angleDeg, dist) = ARCameraEngine.relativeBearingAndDistance(from: packet.cameraTransform, to: anchor)
+            if abs(angleDeg) >= 70 && dist <= 3.5 {
                 announceTurnBackIfPassed(target: target, anchor: anchor, currentTransform: packet.cameraTransform)
             }
         }
@@ -2533,68 +2481,11 @@ final class BlindRadarViewModel: ObservableObject {
             isSceneChangeNarrationEnabled = false
             radarEngine.playSwitchCue()
 
-            // 【优先级 1（0.01ms）】：先查此前已经【视觉框选 + LiDAR 测出真实物理坐标】的物品锚点！
-            if let packet = latestPacket,
-               let anchorHit = spatialMemory.findBestMatchingAnchor(named: targetName, currentTransform: packet.cameraTransform) {
-                guidedCaptionCardID = nil
-                guidedVoxelNodeID = nil
-                guidedCaptionZone = "正前"
-                guidedTargetPitchDegrees = nil
-                guidedAnchorObject = anchorHit.object
-                lastTargetWorldPos = anchorHit.object.worldPosition
-                lastTargetSeenTime = Date()
-                lastAnchorGuideVoiceTime = Date()
-                radarEngine.playLockChime()
-                assistantMessage = "📍 真实物理坐标秒中：\(anchorHit.guidance)"
-                speechEngine.speak("\(anchorHit.guidance)。", interrupt: true)
-            } else if let packet = latestPacket,
-               let voxHit = spatialMemory.searchVoxels(for: targetName, currentTransform: packet.cameraTransform) {
-                // 【优先级 2（0.02ms）】：真 3D 体素坐标系（带高处/中层/地面高度分层 + 方差收敛！）→ 原地瞄准搜索！
-                let voxAnchor = SpatialMemoryBuffer.RememberedObject(
-                    id: voxHit.node.id,
-                    arAnchorID: voxHit.node.arAnchorID,
-                    name: targetName,
-                    detailLabel: targetName,
-                    worldPosition: voxHit.node.worldPosition,
-                    timestamp: voxHit.node.lastUpdated,
-                    stdDevMeters: voxHit.node.stdDevMeters,
-                    observationCount: voxHit.node.observationCount
-                )
-                guidedVoxelNodeID = voxHit.node.id
-                guidedCaptionCardID = nil
-                guidedAnchorObject = voxAnchor
-                lastTargetWorldPos = voxHit.node.worldPosition
-                lastTargetSeenTime = Date()
-                lastAnchorGuideVoiceTime = Date()
-                radarEngine.playLockChime()
-                assistantMessage = "📦 3D体素坐标命中 \(voxHit.node.compactCoordTag) σ=\(String(format: "%.2f", voxHit.node.stdDevMeters))m：\(voxHit.guidance)"
-                speechEngine.speak("\(voxHit.guidance)。", interrupt: true)
-            } else if let packet = latestPacket,
-               let textHit = spatialMemory.searchCaptionCards(for: targetName, currentTransform: packet.cameraTransform) {
-                // 【优先级 3（0.1ms）】：窄视野空间文字卡兜底
-                let virtualAnchor = SpatialMemoryBuffer.RememberedObject(
-                    id: textHit.card.id,
-                    arAnchorID: textHit.card.arAnchorID,
-                    name: targetName,
-                    detailLabel: targetName,
-                    worldPosition: textHit.worldPos,
-                    timestamp: textHit.card.timestamp
-                )
-                guidedCaptionCardID = textHit.card.id
-                guidedVoxelNodeID = nil
-                guidedCaptionZone = textHit.matchedZone
-                guidedTargetPitchDegrees = textHit.card.pitchDegrees
-                guidedAnchorObject = virtualAnchor
-                lastTargetWorldPos = textHit.worldPos
-                lastTargetSeenTime = Date()
-                lastAnchorGuideVoiceTime = Date()
-                radarEngine.playLockChime()
-                assistantMessage = "🔭 区域记忆命中（先原地瞄准搜索）：\(textHit.guidance)"
-                speechEngine.speak("\(textHit.guidance)。", interrupt: true)
-            } else {
-                assistantMessage = "🔍 空间记忆暂无「\(targetName)」，正在实时扫描框选..."
-                speechEngine.speak("开始寻找\(targetName)，请缓慢转动。", interrupt: true)
-            }
+            // 【盲人零误导铁律：纯实时视觉寻物优先，彻底禁用历史/跨房间 ARKit 锚点瞎指路！】
+            // 现在 OWL-v2 已达 4+ FPS，完全无需预先扫描建图或依赖历史空间数据；
+            // ARKit + LiDAR 仅在当前镜头亲眼锁定目标后负责“瞬时精准测距、60FPS 防抖追踪与 12 秒内走过提醒”！
+            assistantMessage = "🔍 实时镜头寻找「\(targetName)」中（4FPS 眼见为实，已禁用跨房历史锚点）..."
+            speechEngine.speak("开始寻找\(targetName)，请缓慢转动。", interrupt: true)
             startLiveLoop()
 
         case .recallMemory(let targetName):

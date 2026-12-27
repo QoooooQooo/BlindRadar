@@ -296,9 +296,7 @@ final class SpatialMemoryBuffer {
     private var lastCaptureTime: Date = .distantPast
 
     init() {
-        loadPersistedObjects()
-        loadPersistedCaptionCards()
-        loadPersistedVoxels()
+        // 盲人安全防漂移铁律：每次启动保持全新空白空间，绝不自动载入上次启动/其他房间的历史锚点误导寻物！
     }
 
     var voxelCount: Int { voxelNodes.count }

@@ -1636,50 +1636,48 @@ final class MLXFastVLMProvider: SceneQAProvider {
         } else {
             switch context.inspectMode {
             case .panoramicGuide(let env):
-                maxTokens = 92
+                maxTokens = 68
                 temperature = 0.25
                 switch env {
                 case .auto:
                     prompt = """
-                    你是盲人全景导览助手（严禁描述路面材质、地板材质、墙面材质或无关风景，切勿把墙面反光误认成玻璃）。
-                    第1行必须先判断当前环境，只输出一个标签：[室内房间] 或 [建筑内部] 或 [室外户外]。
-                    第2行严格按该环境规则用一句简短中文（45字内，不重复）播报：
-                    - 若为[室内房间]：先报整体房间布局与左中右主要家具及通道是否畅通，再报门窗方向和关键物品方位。
-                    - 若为[建筑内部]：优先结合OCR念出门牌号、房号、电梯标识、楼层数字或导视出口牌，再报前方通道障碍与距离。
-                    - 若为[室外户外]：优先报前方路障、台阶、遮挡物、斑马线、红绿灯状态、汽车/电动车/行人方位距离，再结合OCR报出门脸商铺/餐厅名、路牌、电话或广告牌。
+                    你是盲人全景导览助手（严禁编号、严禁重复车/路/床/枕头等句子、严禁描述路面/地板/墙面材质，切勿把反光误认成玻璃）。
+                    第1行只输出一个环境标签：[室内房间] 或 [建筑内部] 或 [室外户外]。
+                    第2行只用一句自然口语（40字内，说完立刻停，不说“这是一个房间”废话）：
+                    - [室内房间]：报左中右主要家具布局、前方通道是否畅通、门窗或出口方向。
+                    - [建筑内部]：优先结合OCR念门牌号、房号、电梯标识、楼层或出口牌，再报前方通道障碍与距离。
+                    - [室外户外]：优先报前方路障、台阶、遮挡物、斑马线、红绿灯、汽车/电动车/行人及距离，再结合OCR报商铺/餐厅门脸名、路牌或电话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .indoorRoom:
                     prompt = """
-                    [室内房间]盲人空间导览（45字内，禁废话、严禁描述地板或墙面材质）。
-                    先说当前房间整体布局与左中右主要家具、前方通道是否畅通，再说门/出口方向和桌面/地面关键物品方位。
+                    [室内房间]盲人空间导览（40字内，一句自然口语，严禁编号、严禁重复、严禁描述地板或墙面材质）。
+                    直接报左中右主要家具、前方通道是否畅通，以及门窗或桌面关键物品方位。
                     \(lidarHint)\(ocrHint)
                     """
                 case .indoorBuilding:
                     prompt = """
-                    [建筑内部]盲人导视导航（45字内，禁废话、严禁描述墙面地面材质，切勿把反光误认成玻璃）。
-                    优先结合OCR念出门牌号、房号、电梯标识、楼层、安全出口/卫生间等文字导视，再报前方走廊/大厅通道障碍、门、柱子、台阶与距离。
+                    [建筑内部]盲人导视导航（40字内，一句自然口语，严禁编号、严禁重复、严禁描述墙面地面材质，切勿把反光误认成玻璃）。
+                    优先结合OCR念门牌号、房号、电梯标识、楼层或安全出口，再报前方通道障碍、门、台阶与距离。
                     \(lidarHint)\(ocrHint)
                     """
                 case .outdoor:
                     prompt = """
-                    [室外户外]盲人出行避障与标识播报（45字内，禁废话、严禁描述路面材质、天空或建筑外观，切勿把反光误认成玻璃）。
-                    1. 优先报安全避障：前方有无路障、台阶、遮挡物、斑马线、红绿灯、汽车、电动车、行人及距离；
-                    2. 结合OCR提取关键标识：商铺/餐厅门脸名称、路牌、门牌、广告牌或电话。
+                    [室外户外]盲人出行避障与标识播报（40字内，一句自然口语，严禁编号、严禁重复、严禁描述路面材质、天空或建筑外观）。
+                    优先报前方路障、台阶、斑马线、红绿灯、汽车、电动车、行人及距离，再结合OCR报商铺/餐厅名、路牌、门牌或电话。
                     \(lidarHint)\(ocrHint)
                     """
                 }
 
             case .closeUpDetail:
-                maxTokens = 96
+                maxTokens = 64
                 temperature = 0.20
                 prompt = """
-                你是盲人近距离精细识物与读字助手（50字内，禁废话、禁描述背景桌子或墙面）。
-                只聚焦画面中央/手持物品，结合OCR精准回答：
-                1. 明确说出具体细分品类与关键外观特征（例如：带液晶温度屏的空调遥控器 vs 带数字键的电视遥控器 vs 带刀头的电动剃须刀；大号保温杯 vs 透明塑料杯 vs 玻璃杯）；
-                2. 若画面有包装/药盒/标签/门牌文字，准确念出品名、规格、用法用量、保质期或号码；看不清直说不编造。
+                你是盲人近距离识物与读包装助手。只用一句简洁自然中文（35字内），说完立刻结束。
+                严禁分条编号（禁止1. 2. 3.），严禁输出“具体细分品类：”“外观特征：”“无包装”“无标签”“无文字”等模板废话，严禁重复任何词语。
+                规则：若是遥控器/剃须刀/水杯/打火机/手机等日用品，直接说品牌、细分品类和一眼可辨的特征（如“格力白色空调遥控器，带显示屏和制冷制热键”“黑色中国移动电视遥控器，带数字键和语音键”），不要逐个念按键也不要提有没有标签；若是食品/药品/日化包装袋或盒子，直接念出品牌、品名与关键净含量、规格或保质期，自动忽略OCR乱码且只念一遍。
                 \(ocrHint)
-                用户问题：\(q)
+                问题：\(q)
                 """
 
             case .voiceQuestion:
@@ -1735,15 +1733,18 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 )
 
                 var fullText = ""
+                var acceptedOutput = ""
                 var clauseBuffer = ""
                 var spokenClauses: [String] = []
                 var ttftMs: Int? = nil
                 let delimiters = CharacterSet(charactersIn: "。！？，；\n.!?")
                 let sentenceEnders = CharacterSet(charactersIn: "。！？\n!?")
+                let isCloseUpMode: Bool = (context.inspectMode == .closeUpDetail)
                 let earlyStopCharLimit: Int = {
                     switch context.inspectMode {
-                    case .panoramicGuide, .closeUpDetail: return 76
-                    case .voiceQuestion: return 46
+                    case .panoramicGuide: return 54
+                    case .closeUpDetail: return 42
+                    case .voiceQuestion: return 40
                     }
                 }()
 
@@ -1758,6 +1759,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
 
                     let candidateFull = fullText + chunk
                     if Self.hasTrailingRepetition(in: candidateFull) {
+                        clauseBuffer = ""
                         break
                     }
 
@@ -1765,35 +1767,44 @@ final class MLXFastVLMProvider: SceneQAProvider {
                     clauseBuffer += chunk
 
                     let prefix = "🧠[\(modelTag)·👁·\(ttftMs ?? 0)ms] "
-                    let snapshot = prefix + fullText
-                    DispatchQueue.main.async { onStreamText?(snapshot) }
+                    let displayPreview = acceptedOutput.isEmpty ? Self.cleanSpokenClause(fullText) : (acceptedOutput + Self.cleanSpokenClause(clauseBuffer))
+                    DispatchQueue.main.async { onStreamText?(prefix + displayPreview) }
 
-                    if clauseBuffer.count >= 5,
+                    if clauseBuffer.count >= 4,
                        chunk.rangeOfCharacter(from: delimiters) != nil {
-                        let spokenClause = clauseBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rawClause = clauseBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                         clauseBuffer = ""
-                        let norm = Self.normalizeForDedup(spokenClause)
+                        let cleanedClause = Self.cleanSpokenClause(rawClause)
+                        let norm = Self.normalizeForDedup(cleanedClause)
                         if !norm.isEmpty {
-                            if spokenClauses.contains(where: { $0 == norm || (norm.count >= 4 && ($0.contains(norm) || norm.contains($0))) }) {
+                            // 精细识物模式下，一旦识别完物品，直接掐断“无包装或标签 / 标签文字：无”类废话循环！
+                            if isCloseUpMode && !spokenClauses.isEmpty && Self.isUselessNoTextFiller(norm) {
+                                break
+                            }
+                            if Self.isDuplicateClause(norm, against: spokenClauses) {
                                 break
                             }
                             spokenClauses.append(norm)
-                            DispatchQueue.main.async { onSentenceReady?(spokenClause) }
+                            acceptedOutput += (acceptedOutput.isEmpty ? "" : (acceptedOutput.hasSuffix("]") ? "\n" : "")) + cleanedClause
+                            DispatchQueue.main.async { onSentenceReady?(cleanedClause) }
                         }
-                        if fullText.count >= earlyStopCharLimit && chunk.rangeOfCharacter(from: sentenceEnders) != nil {
+                        if acceptedOutput.count >= earlyStopCharLimit && chunk.rangeOfCharacter(from: sentenceEnders) != nil {
                             break
                         }
                     }
                 }
 
-                let tail = clauseBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = Self.cleanSpokenClause(clauseBuffer.trimmingCharacters(in: .whitespacesAndNewlines))
                 let tailNorm = Self.normalizeForDedup(tail)
                 if !tailNorm.isEmpty,
-                   !spokenClauses.contains(where: { $0 == tailNorm || (tailNorm.count >= 4 && ($0.contains(tailNorm) || tailNorm.contains($0))) }) {
+                   !(isCloseUpMode && !spokenClauses.isEmpty && Self.isUselessNoTextFiller(tailNorm)),
+                   !Self.isDuplicateClause(tailNorm, against: spokenClauses) {
+                    acceptedOutput += (acceptedOutput.isEmpty ? "" : (acceptedOutput.hasSuffix("]") ? "\n" : "")) + tail
                     DispatchQueue.main.async { onSentenceReady?(tail) }
                 }
                 let finalPrefix = "🧠[\(modelTag)·👁·\(ttftMs ?? 0)ms] "
-                return finalPrefix + Self.stripThinkingTags(fullText)
+                let cleanFinal = acceptedOutput.isEmpty ? Self.cleanSpokenClause(Self.stripThinkingTags(fullText)) : Self.stripThinkingTags(acceptedOutput)
+                return finalPrefix + cleanFinal
             }
 
             let trimmed = finalOutput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1818,21 +1829,77 @@ final class MLXFastVLMProvider: SceneQAProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// 清洗小模型偶尔带出的分条编号和模板废话前缀（如“1. 具体细分品类：”“2. 包装/标签文字：”）
+    private static func cleanSpokenClause(_ text: String) -> String {
+        var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        s = s.replacingOccurrences(of: #"^\s*\d+\s*[\.、\)]\s*"#, with: "", options: .regularExpression)
+        for label in [
+            "具体细分品类：", "具体细分品类:", "物品类别：", "物品类别:",
+            "关键外观特征：", "关键外观特征:", "外观特征：", "外观特征:",
+            "包装/标签文字：", "包装/标签文字:", "标签文字：", "标签文字:",
+            "包装文字：", "包装文字:", "主要文字：", "主要文字:"
+        ] {
+            if s.hasPrefix(label) {
+                s = String(s.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return s
+    }
+
+    /// 识别“无包装或标签 / 标签文字无 / 无明显文字”等无意义补位废话，避免在识别完遥控器/打火机后啰嗦复读
+    private static func isUselessNoTextFiller(_ normWithoutDigits: String) -> Bool {
+        let uselessPatterns = [
+            "无包装", "无标签", "无文字", "没有包装", "没有标签", "没有文字",
+            "无清晰文字", "未见文字", "未发现文字", "未见标签", "无包装或标签",
+            "无标签文字", "标签无", "包装无", "文字无", "无"
+        ]
+        if uselessPatterns.contains(normWithoutDigits) { return true }
+        if normWithoutDigits.count <= 10 && (normWithoutDigits.contains("无包装") || normWithoutDigits.contains("无标签") || normWithoutDigits.contains("无文字")) {
+            return true
+        }
+        return false
+    }
+
+    /// 去重标准化：同时剔除标点、空白与数字，彻底识破“2. 无包装或标签 / 3. 无包装或标签”类递增编号复读！
     private static func normalizeForDedup(_ text: String) -> String {
-        let stripSet = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
+        let stripSet = CharacterSet.punctuationCharacters
+            .union(.whitespacesAndNewlines)
+            .union(.decimalDigits)
         return String(text.unicodeScalars.filter { !stripSet.contains($0) })
     }
 
+    private static func isDuplicateClause(_ norm: String, against previous: [String]) -> Bool {
+        guard !norm.isEmpty else { return false }
+        return previous.contains { prev in
+            if prev == norm { return true }
+            if norm.count >= 4 && prev.count >= 4 && (prev.contains(norm) || norm.contains(prev)) {
+                return true
+            }
+            return false
+        }
+    }
+
     private static func hasTrailingRepetition(in text: String) -> Bool {
+        // 1. 连续同段复读（忽略编号数字，瞬间拦截 2.无包装 3.无包装 / 前方有道路 前方有道路）
         let norm = normalizeForDedup(text)
         let chars = Array(norm)
         let n = chars.count
-        guard n >= 8 else { return false }
-        let maxPeriod = min(18, n / 2)
-        for p in 4...maxPeriod {
-            let tail1 = chars[(n - p)..<n]
-            let tail2 = chars[(n - 2 * p)..<(n - p)]
-            if tail1.elementsEqual(tail2) {
+        if n >= 8 {
+            let maxPeriod = min(22, n / 2)
+            for p in 4...maxPeriod {
+                let tail1 = chars[(n - p)..<n]
+                let tail2 = chars[(n - 2 * p)..<(n - p)]
+                if tail1.elementsEqual(tail2) {
+                    return true
+                }
+            }
+        }
+        // 2. 隔句复读（如“前方有道路，前方有车辆，前方有道路”或“床的前方有枕头...床的前方有枕头”）
+        let rawClauses = text.components(separatedBy: CharacterSet(charactersIn: "。！？，；\n.!?"))
+            .map { normalizeForDedup($0) }
+            .filter { $0.count >= 4 }
+        if rawClauses.count >= 2, let last = rawClauses.last {
+            if rawClauses.dropLast().contains(where: { $0 == last || $0.contains(last) || last.contains($0) }) {
                 return true
             }
         }

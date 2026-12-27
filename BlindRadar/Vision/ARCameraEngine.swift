@@ -78,7 +78,8 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
 
     func start() {
         guard !isRunning else { return }
-        runSession(useSavedWorldMap: true)
+        // 盲人零误导模式：每次启动永远建立全新本地坐标系，绝不自动加载其他房间的旧 ARWorldMap 导致重定位卡死与跨房漂移！
+        runSession(useSavedWorldMap: false)
     }
 
     /// 清空旧空间坐标系与锚点，重新启动全新 ARKit 会话（用于“重新扫描”整个房间）
