@@ -182,11 +182,15 @@ enum SceneEnvironmentMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// 物理隔离的两大视觉强模型理解模式 + 自由语音问答
+/// 物理隔离的视觉强模型理解模式 + 自动巡航事件模式 + 自由语音问答
 enum SceneInspectMode: Equatable {
-    /// 按钮 1【全景导览】：先判室内房间 / 建筑内部 / 室外户外，再按场景输出空间布局 / 导视门牌电梯 / 户外避障交通标识
+    /// 按钮 1【单次看前方 / 全景导览】：单点触发一次完整场景播报
     case panoramicGuide(environment: SceneEnvironmentMode)
-    /// 按钮 2【精细识物/读文字】：用强模型(2B) + 1440px OCR 精细区分相似物（空调/电视遥控器、剃须刀、水杯材质）与读包装文字
+    /// 按钮 2【实时巡航（事件驱动）】：1.8秒周期静默巡检，有新障碍/门牌/指引牌/路口才用极简口语播报，无事输出“无”保持静音
+    case eventCruise(environment: SceneEnvironmentMode)
+    /// 指示牌/路牌专项读图：结合 1440px OCR 与视觉箭头方向（← → ↑）完整播报所有目的地与牌子自身方位
+    case signboardRead
+    /// 按钮 3【精细识物/读文字】：用强模型(2B) + 1440px OCR 精细区分相似物（空调/电视遥控器、剃须刀、水杯材质）与读包装文字
     case closeUpDetail
     /// 自由语音提问
     case voiceQuestion
@@ -196,6 +200,14 @@ enum SceneInspectMode: Equatable {
 enum VoiceIntent: Equatable {
     /// 【最高优先级】停 / 停止 / 取消 / 找到了 / 闭嘴
     case stopAll
+    /// 室外/楼道实测语音意见与报错记录（如“记录问题：刚才电梯牌没报出来”）
+    case recordFieldFeedback(note: String)
+    /// 确认详细朗读刚才主动询问的长告示牌（如“好的” / “念吧” / “详细读”）
+    case confirmReadPendingNotice
+    /// 纠正当前错框（如“不是这个” / “认错了” / “换一个”）
+    case rejectCurrentTarget
+    /// 开启实时安全巡航（独立于单次看前方）
+    case startOutdoorCruise
     /// 空间建图：连续场景扫描 + 批量把画面中所有物品绑定到 ARKit 3D 锚点
     case startSceneMapping
     /// 清空旧空间并重新扫描建图（当房间物品大面积变动时）

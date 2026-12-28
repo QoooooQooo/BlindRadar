@@ -790,6 +790,222 @@ final class ARCameraEngine: NSObject, FrameSource, ARSessionDelegate {
         return (mean, variance)
     }
 
+    /// 超轻量室外强光/高光过曝比例检测（64 点采样 Y 平面，< 0.01ms，返回亮度 >= 242 的像素占比 0..1）
+    static func sampleOverexposedRatio(from pixelBuffer: CVPixelBuffer) -> Float {
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) > 0 else { return 0 }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return 0 }
+        let width = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let height = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let stride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+
+        var brightCount = 0
+        let grid = 8
+        for r in 0..<grid {
+            let py = (r + 1) * height / (grid + 1)
+            for c in 0..<grid {
+                let px = (c + 1) * width / (grid + 1)
+                if bytes[py * stride + px] >= 242 {
+                    brightCount += 1
+                }
+            }
+        }
+        return Float(brightCount) / Float(grid * grid)
+    }
+
+    /// 60Hz LiDAR 生命安全结构化危险检测结果（真台阶/坑沟阶跃断层 + 温和下坡区分 + 悬空撞头障碍）
+    struct SpatialSafetyHazard {
+        let dropoffDetected: Bool
+        let dropoffDropMeters: Float
+        let dropoffDistanceMeters: Float?
+        let downhillSlopeDetected: Bool
+        let overheadMeters: Float?
+    }
+
+    /// 基于 ARKit 重力对齐世界坐标系的 60Hz 局部地面斜率 + 阶跃突变安全扫描（< 0.06ms）：
+    /// 1. 严格区分「平整缓下坡/沙滩斜坡（连续线性下降，不报警或仅轻提示“前方下坡”）」与「真下台阶/坑沟（相对脚前切面陡峭塌陷 >= 17cm 且局地坡度骤变 >= 26°）」；
+    /// 2. 悬空撞头（白手杖盲区）：头胸高度（floorY + 1.32~2.05m）1.65m 内有实体障碍，而下方通道畅通。
+    static func sampleSpatialSafetyHazards(packet: CameraFramePacket) -> SpatialSafetyHazard {
+        guard let depthMap = packet.depthMap else {
+            return SpatialSafetyHazard(dropoffDetected: false, dropoffDropMeters: 0, dropoffDistanceMeters: nil, downhillSlopeDetected: false, overheadMeters: nil)
+        }
+
+        let fx = packet.cameraIntrinsics.columns.0.x
+        let fy = packet.cameraIntrinsics.columns.1.y
+        let cx = packet.cameraIntrinsics.columns.2.x
+        let cy = packet.cameraIntrinsics.columns.2.y
+        guard fx > 1, fy > 1 else {
+            return SpatialSafetyHazard(dropoffDetected: false, dropoffDropMeters: 0, dropoffDistanceMeters: nil, downhillSlopeDetected: false, overheadMeters: nil)
+        }
+
+        CVPixelBufferLockBaseAddress(depthMap, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(depthMap, .readOnly) }
+        if let conf = packet.confidenceMap {
+            CVPixelBufferLockBaseAddress(conf, .readOnly)
+        }
+        defer {
+            if let conf = packet.confidenceMap {
+                CVPixelBufferUnlockBaseAddress(conf, .readOnly)
+            }
+        }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(depthMap) else {
+            return SpatialSafetyHazard(dropoffDetected: false, dropoffDropMeters: 0, dropoffDistanceMeters: nil, downhillSlopeDetected: false, overheadMeters: nil)
+        }
+        let width = CVPixelBufferGetWidth(depthMap)
+        let height = CVPixelBufferGetHeight(depthMap)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(depthMap)
+        let confBase = packet.confidenceMap.flatMap { CVPixelBufferGetBaseAddress($0) }
+        let confRowBytes = packet.confidenceMap.map { CVPixelBufferGetBytesPerRow($0) } ?? 0
+        let imgW = Float(packet.imageResolution.width)
+        let imgH = Float(packet.imageResolution.height)
+        let camT = packet.cameraTransform
+        let camX = camT.columns.3.x
+        let camY = camT.columns.3.y
+        let camZ = camT.columns.3.z
+
+        @inline(__always)
+        func sampleWorldPoint(u: Float, v: Float, minConf: UInt8) -> (d: Float, horiz: Float, wy: Float)? {
+            let px = min(max(Int(u * Float(width - 1)), 0), width - 1)
+            let py = min(max(Int(v * Float(height - 1)), 0), height - 1)
+            if let cb = confBase {
+                let cVal = cb.advanced(by: py * confRowBytes).assumingMemoryBound(to: UInt8.self)[px]
+                if cVal < minConf { return nil }
+            }
+            let d = baseAddress.advanced(by: py * bytesPerRow).assumingMemoryBound(to: Float32.self)[px]
+            guard d.isFinite, d >= 0.25, d <= 4.5 else { return nil }
+            let xCam = (u * imgW - cx) / fx * d
+            let yCam = -(v * imgH - cy) / fy * d
+            let zCam = -d
+            let wPos = camT * SIMD4<Float>(xCam, yCam, zCam, 1.0)
+            let dx = wPos.x - camX
+            let dz = wPos.z - camZ
+            let horiz = sqrt(dx * dx + dz * dz)
+            return (d, horiz, wPos.y)
+        }
+
+        // 1. 沿前方地面从近到远采 5 条横截面（u 从 0.86 脚前扫到 0.62 前方），拟合实时脚下切面斜率，严查陡峭阶跃断层！
+        var dropDetected = false
+        var maxDropM: Float = 0
+        var dropDistM: Float? = nil
+        var downhillSlope = false
+
+        if packet.pitchDegrees < -10.0 {
+            let uRows: [Float] = [0.86, 0.80, 0.74, 0.68, 0.62]
+            var rowProfile: [(horiz: Float, y: Float, dist: Float)] = []
+            for u in uRows {
+                var hs: [Float] = []
+                var ys: [Float] = []
+                var ds: [Float] = []
+                for c in 0..<5 {
+                    let v: Float = 0.36 + Float(c) * 0.07
+                    if let pt = sampleWorldPoint(u: u, v: v, minConf: 1), pt.d >= 0.65, pt.d <= 3.10 {
+                        // 过滤非地面高墙点（高于相机下 0.45m 以上不可能是脚前地面）
+                        if pt.wy <= camY - 0.50 {
+                            hs.append(pt.horiz)
+                            ys.append(pt.wy)
+                            ds.append(pt.d)
+                        }
+                    }
+                }
+                if ys.count >= 3 {
+                    hs.sort(); ys.sort(); ds.sort()
+                    let mid = ys.count / 2
+                    rowProfile.append((hs[mid], ys[mid], ds[mid]))
+                }
+            }
+
+            if rowProfile.count >= 3 {
+                // 用脚前最近两行实时估计当前脚下斜率（彻底消除旧 floorY 滞留在坡顶导致的 21 次误报！）
+                let r0 = rowProfile[0]
+                let r1 = rowProfile[1]
+                let dh01 = max(0.18, r1.horiz - r0.horiz)
+                let nearSlope = max(-0.26, min(0.18, (r1.y - r0.y) / dh01)) // 限幅在 [-14.5°, +10°] 合理缓坡内
+
+                // 检查后续相邻横截面是否出现【陡峭阶跃突变】（台阶/坑沟/断崖）
+                for idx in 1 ..< (rowProfile.count - 1) {
+                    let a = rowProfile[idx]
+                    let b = rowProfile[idx + 1]
+                    let segDH = max(0.08, b.horiz - a.horiz)
+                    let segDrop = a.y - b.y
+                    let segAngleDeg = atan2(segDrop, segDH) * (180.0 / .pi)
+
+                    // 相对脚前近距平面切线的偏离落差
+                    let expectedY = r0.y + nearSlope * (b.horiz - r0.horiz)
+                    let tangentDeviation = expectedY - b.y
+
+                    // 必须同时满足：局部相邻段垂直下挫 >= 17cm + 局地陡角 >= 26° + 低于脚前斜坡切面 >= 17cm！
+                    if segDrop >= 0.17 && segAngleDeg >= 26.0 && tangentDeviation >= 0.17 && b.dist <= 2.60 {
+                        dropDetected = true
+                        if tangentDeviation > maxDropM {
+                            maxDropM = tangentDeviation
+                            dropDistM = b.dist
+                        }
+                    }
+                }
+
+                // 若无陡峭阶跃，但整体平滑向下倾斜 5°~15°（如石板下坡小路/沙滩斜坡），标记为温和下坡！
+                if !dropDetected, let last = rowProfile.last {
+                    let totalDH = max(0.40, last.horiz - r0.horiz)
+                    let overallSlopeDeg = atan2(r0.y - last.y, totalDH) * (180.0 / .pi)
+                    if overallSlopeDeg >= 5.5 && overallSlopeDeg <= 16.0 && (r0.y - last.y) >= 0.14 {
+                        downhillSlope = true
+                    }
+                }
+            }
+        }
+
+        // 2. 悬空撞头障碍检测（树枝、雨棚、低门框、路牌：头胸高度 1.65m 内有实体，但下方通道宽敞无墙）
+        var headDists: [Float] = []
+        var lowerClearDists: [Float] = []
+        let headMinY = packet.floorY.map { $0 + 1.32 } ?? (camY - 0.12)
+        let headMaxY = packet.floorY.map { $0 + 2.05 } ?? (camY + 0.55)
+        for r in 0..<3 {
+            let u: Float = 0.10 + Float(r) * 0.08
+            for c in 0..<4 {
+                let v: Float = 0.35 + Float(c) * 0.10
+                if let pt = sampleWorldPoint(u: u, v: v, minConf: 2),
+                   pt.d >= 0.35, pt.d <= 1.65,
+                   pt.wy >= headMinY, pt.wy <= headMaxY {
+                    headDists.append(pt.d)
+                }
+            }
+        }
+        var overheadMeters: Float? = nil
+        if headDists.count >= 4 {
+            headDists.sort()
+            let headMin = headDists[headDists.count / 4]
+            for r in 0..<2 {
+                let u: Float = 0.54 + Float(r) * 0.10
+                for c in 0..<4 {
+                    let v: Float = 0.35 + Float(c) * 0.10
+                    if let pt = sampleWorldPoint(u: u, v: v, minConf: 1) {
+                        lowerClearDists.append(pt.d)
+                    }
+                }
+            }
+            let lowerMedian: Float = {
+                guard !lowerClearDists.isEmpty else { return 3.5 }
+                let s = lowerClearDists.sorted()
+                return s[s.count / 2]
+            }()
+            if lowerMedian >= headMin + 0.55 {
+                overheadMeters = headMin
+            }
+        }
+
+        return SpatialSafetyHazard(
+            dropoffDetected: dropDetected,
+            dropoffDropMeters: maxDropM,
+            dropoffDistanceMeters: dropDistM,
+            downhillSlopeDetected: downhillSlope,
+            overheadMeters: overheadMeters
+        )
+    }
+
     // MARK: - LiDAR 目标距离采样 & 上半身防撞护盾
 
     /// 从 LiDAR 深度图中采样指定 Vision 归一化框中心区域的中位数距离（米），并过滤低置信度反光/远景噪点

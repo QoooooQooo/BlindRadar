@@ -1,0 +1,47 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "blindradar-vector-sync",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.2,
+      "persist": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "blindradar-vectors-db",
+      "database_id": "e49bc0ba-2526-472c-af76-0f00af99bad3",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "BANK_KV",
+      "id": "1aa8aa373fb141a3869b2ce4b2dc5aad"
+    }
+  ],
+  "vars": {
+    "MIN_DEVICE_QUORUM": "2",
+    "CLUSTER_SIM_THRESHOLD": "0.86",
+    "SAME_DEVICE_DEDUP_THRESHOLD": "0.985",
+    "MODEL_VERSION": "owlv2-base-patch16-640"
+  },
+  "triggers": {
+    "crons": ["0 */2 * * *"]
+  }
+  // Secret configured via Cloudflare API / wrangler secret put:
+  // - API_KEY (Bearer / X-API-Key for upload & admin endpoints)
+}

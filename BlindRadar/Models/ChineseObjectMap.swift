@@ -422,6 +422,31 @@ enum ChineseObjectMap {
             return .stopAll
         }
 
+        // 1.1 室外/楼道实测语音意见与报错记录（绝不误入找物流程，永久留档）
+        let feedbackPrefixes = ["记录问题", "反馈问题", "记一下问题", "记录错误", "记录一下", "记一下", "报错", "提个意见", "记录意见", "反馈一下", "意见记录"]
+        if feedbackPrefixes.contains(where: { trimmed.contains($0) }) {
+            return .recordFieldFeedback(note: trimmed)
+        }
+
+        // 1.15 确认详细朗读刚刚询问的长告示牌
+        let confirmNoticeSet: Set<String> = ["好", "好的", "好啊", "要", "需要", "念", "念吧", "念一下", "读吧", "详细念", "详细读", "帮我念", "帮我读"]
+        let strippedConfirm = trimmed.replacingOccurrences(of: "。", with: "").replacingOccurrences(of: "！", with: "").replacingOccurrences(of: "，", with: "")
+        if confirmNoticeSet.contains(strippedConfirm) {
+            return .confirmReadPendingNotice
+        }
+
+        // 1.2 实时纠错 / 排除错框 / 切换下一个同类目标
+        let rejectPhrases = ["不是这个", "认错了", "找错了", "搞错了", "换一个", "下一个目标", "不是它", "识错了"]
+        if rejectPhrases.contains(where: { text.contains($0) }) {
+            return .rejectCurrentTarget
+        }
+
+        // 1.3 开启实时安全巡航（酒店楼道/室外连续事件驱动监测）
+        let cruisePhrases = ["开始巡航", "开启巡航", "室外巡航", "户外巡航", "室外导航", "户外导航", "开始巡路", "楼道巡航", "自动巡航", "实时巡航", "实时检测"]
+        if cruisePhrases.contains(where: { text.contains($0) }) {
+            return .startOutdoorCruise
+        }
+
         // 1.4 / 1.5 手动全屋建图入口在 Phase 0 暂停（代码保留不删，置 true 即可随时恢复）
         if isManualMappingVoiceEnabled {
             let rescanTriggers = ["重新扫描", "重新建图", "重扫", "重置锚点", "清空锚点", "更新空间", "更新锚点"]
@@ -564,7 +589,10 @@ enum ChineseObjectMap {
             return .needsClarification
         }
 
-        // 1. 特例短语
+        // 1. 特例复合短语（防止短词“电视机/空调”抢先截胡“电视机遥控器/空调遥控器”！）
+        if cleaned.contains("遥控器") || cleaned.contains("遥控") {
+            return .matched("遥控器")
+        }
         if cleaned.contains("灯的开关") || cleaned.contains("开灯的开关") {
             return .matched("灯开关")
         }
@@ -598,6 +626,23 @@ enum ChineseObjectMap {
             return .matched(normalized)
         }
         return .needsClarification
+    }
+
+    /// 室外测试语音反馈高频离线 ASR 谐音纠偏（保留原句的同时修正“入账→路障 / 10吨→石墩 / 空沟→坑沟 / 点题→电梯 / 办法先→斑马线 / 女鬼→立柜”）
+    static func normalizeFieldFeedbackTranscript(_ raw: String) -> String {
+        var s = raw
+        let fixes: [(String, String)] = [
+            ("入账", "路障"), ("路闸", "路障"),
+            ("10吨", "石墩"), ("十吨", "石墩"), ("石吨", "石墩"),
+            ("空沟", "坑沟"), ("QQ", "坑沟"),
+            ("点题", "电梯"), ("女鬼", "立柜"),
+            ("办法先", "斑马线"), ("播报权", "播报全"),
+            ("对象来过", "对向来过")
+        ]
+        for (wrong, right) in fixes {
+            s = s.replacingOccurrences(of: wrong, with: right)
+        }
+        return s
     }
 
     private static func collapseConsecutiveDuplicateChars(_ s: String) -> String {

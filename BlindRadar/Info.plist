@@ -51,5 +51,7 @@
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 	</array>
+	<key>BlindRadarSyncAPIKey</key>
+	<string>$(BLINDRADAR_SYNC_API_KEY)</string>
 </dict>
 </plist>

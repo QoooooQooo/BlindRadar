@@ -39,6 +39,14 @@ final class BlindRadarViewModel: ObservableObject {
     /// 强模型精判开关（仅在点击「全景导览」「精细识物/读字」或语音问细节时启用 Qwen3-VL-2B，绝不在高速寻物时偷偷切模型！）
     @Published var useStrong2BForInspection: Bool = true
     @Published var isSceneChangeNarrationEnabled: Bool = false
+    /// 物理独立于“单次看前方”的【实时安全巡航】模式（1.8秒事件驱动 + 60Hz 来车TTC/坑沟跌落/悬空撞头，有事才播、无事闭嘴！）
+    @Published var isOutdoorCruiseEnabled: Bool = false
+    /// 测试期全量留存图片（默认开启；关闭切换为日常 10 分钟滚动自动清理）
+    @Published var isTestRetentionMode: Bool = ScanDebugLogger.shared.isTestRetentionMode {
+        didSet { ScanDebugLogger.shared.isTestRetentionMode = isTestRetentionMode }
+    }
+    @Published var fieldFeedbackCount: Int = 0
+    @Published var cloudQueuedVectors: Int = CloudVectorSyncClient.shared.pendingCount
     @Published var isSceneMappingEnabled: Bool = false
     @Published var isAnsweringScene: Bool = false
     @Published var useChinaMirror: Bool = false {
@@ -174,6 +182,15 @@ final class BlindRadarViewModel: ObservableObject {
     private var brightFrameStreak: Int = 0
     private var occludedFrameStreak: Int = 0
     private var hasAnnouncedLock: Bool = false
+    /// 标记当前是否正在播报“未找到/疑似发现/核对误报/已排除”等非确认语音；一旦 2B 精确确认真目标立即强制截断并播报“已确认找到”！
+    private var isSpeakingNonLockStatus: Bool = false
+    private var lastSuspectedVoiceTime: Date = .distantPast
+    /// 2帧出生防抖 + 3帧丢失宽限 + 同点 6.5 秒播报去重（彻底根治多疑似目标横跳与不停复读“已找到”）
+    private var suspectCandidateRect: CGRect? = nil
+    private var suspectCandidateStreak: Int = 0
+    private var lockedConsecutiveMisses: Int = 0
+    private var lastConfirmedAnnouncementPos: SIMD3<Float>? = nil
+    private var lastConfirmedAnnouncementTime: Date = .distantPast
     private var lastVoiceUpdateTime: Date = .distantPast
     private var lastVoiceSpokenDist: Float? = nil
     private var lastVoiceSpokenZone: StableHorizontalZone? = nil
@@ -218,6 +235,32 @@ final class BlindRadarViewModel: ObservableObject {
     }
     /// 本次寻物已被特写验真明确排除的 3D 误报位置黑名单（避免下一秒又重复框到同一个塑料袋/饮料瓶！）
     private var rejectedWorldPositionsForCurrentSearch: [SIMD3<Float>] = []
+    /// 最近一次 OWL-v2 命中的 512 维特征向量与得分（用于 2B 纠错或“不是这个”时异步上传 Cloudflare 聚合云！）
+    private var lastOwlEmbedding: [Float] = []
+    private var lastOwlScore: Float = 0
+    private var lastOwlNegScore: Float = 0
+    /// 60Hz LiDAR 双向靠近 TTC、跌落坑沟与悬空撞头防抖追踪器
+    private var prevCenterLiDARDist: Float? = nil
+    private var prevCenterLiDARTime: CFAbsoluteTime = 0
+    private var closingThreatStreak: Int = 0
+    private var dropoffHazardStreak: Int = 0
+    private var overheadHazardStreak: Int = 0
+    private var lastDropoffAlertTime: Date = .distantPast
+    private var lastOverheadAlertTime: Date = .distantPast
+    private var lastVehicleTTCAlertTime: Date = .distantPast
+    /// OWL-v2 5~18m 远距来车/电动车单目框宽膨胀率 TTC 追踪
+    private var prevThreatWidthByLabel: [String: (width: CGFloat, ts: CFAbsoluteTime, streak: Int)] = [:]
+    /// 1.8 秒自动巡航 15 秒同类事件去重冷却表 + 移动触发门控 + 待确认长告示牌缓存
+    private var cruiseRecentPhrases: [String: Date] = [:]
+    private var lastCruiseVLMForward: SIMD3<Float>? = nil
+    private var lastCruiseVLMPosition: SIMD3<Float>? = nil
+    private var lastCruiseVLMTime: Date = .distantPast
+    private var lastSpokenAnnouncementForFeedback: String = ""
+    private var lastCruiseOCRStrings: [String] = []
+    private var pendingLongNoticeOCR: [String] = []
+    private var pendingLongNoticeTime: Date = .distantPast
+    private var downhillSlopeStreak: Int = 0
+    private var lastDownhillAlertTime: Date = .distantPast
 
     private var memoryWarningObserver: NSObjectProtocol?
     private var intentActionObserver: NSObjectProtocol?
@@ -862,6 +905,98 @@ final class BlindRadarViewModel: ObservableObject {
 
     // MARK: - 换视角播报 & 精准视觉锁框寻物循环
 
+    /// 独立入口【实时安全巡航】：与“单次看前方(全景导览)”彻底物理分离！
+    /// 1.8 秒自动事件驱动巡检（酒店门牌/大堂电梯指引牌/障碍/路口 + 迎面来车 TTC + 坑沟下台阶 + 悬空撞头），有新事件才简短播报，通道畅通保持静音！
+    func toggleOutdoorCruise() {
+        if isOutdoorCruiseEnabled {
+            stopLiveLoop()
+            speechEngine.stop()
+            assistantMessage = "⏹ 实时巡航已停，切回安静待命。"
+            speechEngine.speak("实时巡航已关闭。", interrupt: true)
+            return
+        }
+
+        stopLiveLoop()
+        clearVisualLock()
+        activeSearchTarget = nil
+        isSceneChangeNarrationEnabled = false
+        isSceneMappingEnabled = false
+        cruiseRecentPhrases.removeAll()
+        prevThreatWidthByLabel.removeAll()
+        lastCruiseVLMForward = nil
+        lastCruiseVLMPosition = nil
+        lastCruiseVLMTime = .distantPast
+        isOutdoorCruiseEnabled = true
+        radarEngine.playSwitchCue()
+        assistantMessage = "🚶 实时安全巡航已开（1.8秒静默扫描：有障碍/来车/坑沟/门牌电梯才播报，无事保持静音）"
+        speechEngine.speak("实时巡航已开启，有危险或关键牌子会提醒你，平时保持静音。", interrupt: true)
+        startLiveLoop()
+    }
+
+    /// 室外/酒店楼道测试专用：语音记录意见或报错（自动保存转写 + 当下高清图 + 深度 + 最近一次播报，绝不被自动清理！）
+    func recordFieldFeedbackNote(_ transcript: String) {
+        let pkt = latestPacket
+        let envTag = detectedEnvironmentBadge ?? preferredSceneEnvironment.shortTitle
+        let lastSpoken = lastSpokenAnnouncementForFeedback.isEmpty ? assistantMessage : lastSpokenAnnouncementForFeedback
+        let imgName = ScanDebugLogger.shared.logFieldFeedback(
+            transcript: transcript,
+            lastAnnouncement: lastSpoken,
+            ocrLines: lastCruiseOCRStrings,
+            envBadge: envTag,
+            zoneDepth: zoneDepth,
+            pitchDeg: cameraPitchDeg,
+            pixelBuffer: pkt?.pixelBuffer
+        )
+        fieldFeedbackCount += 1
+        radarEngine.playLockChime()
+        assistantMessage = "📝 已永久记录第 \(fieldFeedbackCount) 条实测反馈（\(imgName)）：\(transcript)"
+        speechEngine.speak("已记录。", interrupt: true)
+    }
+
+    /// 语音说“不是这个 / 认错了 / 换一个”：秒排当前错框坐标 + 后台 2B 核对真身并静默上传 512 维向量至 Cloudflare！
+    func rejectCurrentLockedTarget() {
+        guard let target = activeSearchTarget else {
+            speechEngine.speak("当前没有正在锁定的目标。", interrupt: true)
+            return
+        }
+        if let pos = lastTargetWorldPos {
+            rejectedWorldPositionsForCurrentSearch.append(pos)
+        }
+        let savedRect = lockedVisualTarget?.normalizedRect
+        let savedEmbed = lastOwlEmbedding
+        let savedScore = lastOwlScore
+        let savedNeg = lastOwlNegScore
+        let savedDist = lockedVisualTarget?.distanceMeters
+        let savedPacket = latestPacket
+        clearVisualLock()
+        lastTargetWorldPos = nil
+        radarEngine.playSwitchCue()
+        assistantMessage = "⏭️ 已排除当前误报，继续寻找真正的「\(target)」..."
+        isSpeakingNonLockStatus = true
+        speechEngine.speak("已排除，继续找\(target)。", interrupt: true)
+
+        // 后台异步让 2B 验出真身并把 512 维特征送往 Cloudflare 多端聚合库
+        if let rect = savedRect, let pb = savedPacket?.pixelBuffer, savedEmbed.count == 512 {
+            let envTag = detectedEnvironmentBadge ?? preferredSceneEnvironment.shortTitle
+            Task {
+                if let verify = await self.mlxQA.verifyCroppedCandidate(target: target, normalizedRect: rect, pixelBuffer: pb) {
+                    let trueLabel = ChineseObjectMap.extractBestHouseholdLabel(fromDescription: verify.unbiasedDescription)
+                        ?? verify.unbiasedDescription
+                    CloudVectorSyncClient.shared.enqueueCorrection(
+                        wrongTarget: target,
+                        trueLabel: trueLabel,
+                        sceneEnv: envTag,
+                        owlScore: savedScore,
+                        negScore: savedNeg,
+                        distM: savedDist,
+                        embedding512: savedEmbed
+                    )
+                    self.cloudQueuedVectors = CloudVectorSyncClient.shared.pendingCount
+                }
+            }
+        }
+    }
+
     func toggleSceneChangeNarration() {
         if isSceneChangeNarrationEnabled {
             stopLiveLoop()
@@ -886,8 +1021,8 @@ final class BlindRadarViewModel: ObservableObject {
     private func startLiveLoop() {
         liveLoopTask?.cancel()
         liveLoopTask = Task { [weak self] in
-            while let self = self, (self.isSceneChangeNarrationEnabled || self.activeSearchTarget != nil || self.isSceneMappingEnabled), !Task.isCancelled {
-                if !self.hasAnyModelReady && !(self.useOWLv2FastDetector && self.isOWLv2Ready && self.activeSearchTarget != nil) {
+            while let self = self, (self.isOutdoorCruiseEnabled || self.isSceneChangeNarrationEnabled || self.activeSearchTarget != nil || self.isSceneMappingEnabled), !Task.isCancelled {
+                if !self.hasAnyModelReady && !(self.useOWLv2FastDetector && self.isOWLv2Ready && (self.activeSearchTarget != nil || self.isOutdoorCruiseEnabled)) {
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     continue
                 }
@@ -904,6 +1039,10 @@ final class BlindRadarViewModel: ObservableObject {
                     await self.runSceneMappingStep(packet: packet)
                     let mapSleep: UInt64 = self.isThermalPowerSaverActive ? 1_200_000_000 : 650_000_000
                     try? await Task.sleep(nanoseconds: mapSleep)
+                } else if self.isOutdoorCruiseEnabled {
+                    await self.runOutdoorCruiseStep(packet: packet)
+                    let cruiseSleep: UInt64 = self.isThermalPowerSaverActive ? 2_200_000_000 : 1_550_000_000
+                    try? await Task.sleep(nanoseconds: cruiseSleep)
                 } else if let target = self.activeSearchTarget {
                     await self.runGroundingAndVerifyStep(target: target, packet: packet)
                     // 0.8B / OWL-v2 极速满帧直驱：砍掉此前 600ms 人为休眠，让 GPU/ANE 背靠背满速冲击高 FPS！
@@ -1054,6 +1193,11 @@ final class BlindRadarViewModel: ObservableObject {
             if let owlHit = await owlv2Detector.detectTarget(target: target, pixelBuffer: packet.pixelBuffer) {
                 let isHit = owlHit.score > 0 && owlHit.normalizedRect.width > 0
                 owlDirectHighConf = isHit && (owlHit.score >= 0.22)
+                if isHit {
+                    lastOwlEmbedding = owlHit.embedding
+                    lastOwlScore = owlHit.score
+                    lastOwlNegScore = owlHit.hardNegScore
+                }
                 groundRes = MLXFastVLMProvider.GroundedTargetResult(
                     found: isHit,
                     normalizedRect: isHit ? owlHit.normalizedRect : nil,
@@ -1125,8 +1269,15 @@ final class BlindRadarViewModel: ObservableObject {
         }
 
         guard res.found, let normRect = res.normalizedRect else {
-            // 如果之前处于锁定状态，但 Qwen 复核确认目标已不在画面里，解除旧绿框并检查是否已经走过！
+            suspectCandidateRect = nil
+            suspectCandidateStreak = 0
+            // 3帧防抖宽限：已确认锁定的目标绝不因单帧抖动/瞬时漏检立刻脱锁重报“已找到”！连续 3 帧都丢了才真正脱锁！
             if lockedVisualTarget != nil {
+                lockedConsecutiveMisses += 1
+                if lockedConsecutiveMisses < 3 {
+                    return
+                }
+                lockedConsecutiveMisses = 0
                 clearVisualLock()
             }
 
@@ -1290,6 +1441,7 @@ final class BlindRadarViewModel: ObservableObject {
             let now = Date()
             if now.timeIntervalSince(lastSearchMissRemindTime) >= 4.5 && !speechEngine.isSpeaking {
                 lastSearchMissRemindTime = now
+                isSpeakingNonLockStatus = true
                 speechEngine.speak("当前画面内未找到。", interrupt: false)
             }
             return
@@ -1376,125 +1528,195 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }()
 
-        if lockedVisualTarget == nil && !isKnownMappedMatch && !owlDirectHighConf {
-            if isTurbo08 {
-                // 0.8B 极速通道：0ms 停顿，直接送 256px / 10tok 极速核对（~120ms），冲刺 1+ FPS！
-                assistantMessage = "⚡ [\(res.latencyMs)ms] 疑似命中「\(target)」，极速核对中..."
-            } else if case .highConfidencePass(let geomSummary) = geomVerdict {
-                assistantMessage = "⚡ 几何吻合(\(geomSummary))，正在极速核对「\(target)」..."
+        let jumpedToNewObject: Bool = {
+            guard lockedVisualTarget != nil, let prevPos = lastTargetWorldPos, let cPos = candWorldPos else { return false }
+            return simd_distance(prevPos, cPos) > 0.48
+        }()
+
+        // 粘滞空间锁（防多目标/多疑似目标来回横跳刷屏“已找到”！）：
+        // 当前已经 2B 精确确认锁住目标 A 时，拒绝 OWL 突然跳到 >0.48m 外另一个候选框 B！
+        // 只有等目标 A 真正连续 3 帧离开镜头、或用户主动说“换一个 / 不是这个”时才允许切换目标！
+        if lockedVisualTarget != nil && jumpedToNewObject {
+            lockedConsecutiveMisses += 1
+            if lockedConsecutiveMisses < 3 {
+                return
+            }
+            lockedConsecutiveMisses = 0
+            clearVisualLock()
+        }
+
+        // 两段式“2帧稳态出生 → 先报疑似 → 2B 精确确认 → 再报已确认找到”铁律：
+        var isPreciselyConfirmed = (lockedVisualTarget != nil && !jumpedToNewObject)
+        let needsPreciseVerify = !isPreciselyConfirmed
+
+        if needsPreciseVerify {
+            // 第一关：2 帧连续位置稳态门槛（彻底过滤单帧闪烁幽灵框，避免多个假目标来回触发“疑似/已找到”！）
+            if let prevR = suspectCandidateRect,
+               abs(prevR.midX - normRect.midX) < 0.24,
+               abs(prevR.midY - normRect.midY) < 0.24 {
+                suspectCandidateStreak += 1
             } else {
-                assistantMessage = "⏸ 疑似发现「\(target)」，正在快速核对..."
-                radarEngine.playSwitchCue()
-                try? await Task.sleep(nanoseconds: 220_000_000)
-                guard activeSearchTarget == target, !isListening else { return }
-                if let sharper = latestPacket {
-                    let f1 = Self.forwardVector(from: packet.cameraTransform)
-                    let f2 = Self.forwardVector(from: sharper.cameraTransform)
-                    if Self.angleDegrees(between: f1, and: f2) <= 2.5 {
-                        verifyPacket = sharper
-                    }
-                }
+                suspectCandidateStreak = 1
+            }
+            suspectCandidateRect = normRect
+            if isUsingOWLv2 && suspectCandidateStreak < 2 && lastOwlScore < 0.55 {
+                assistantMessage = "👀 检测到单帧候选「\(target)」，防抖复查中..."
+                return
             }
 
-            isAnsweringScene = true
-            let verify = await mlxQA.verifyCroppedCandidate(
-                target: target,
-                normalizedRect: normRect,
-                pixelBuffer: verifyPacket.pixelBuffer
-            )
-            isAnsweringScene = false
-            guard activeSearchTarget == target, !isListening else { return }
-
-            if let v = verify, !v.confirmed {
-                let trueLabel = ChineseObjectMap.extractBestHouseholdLabel(fromDescription: v.unbiasedDescription)
-                let rejDist = ARCameraEngine.sampleDistanceMeters(
-                    for: candVisionBox,
-                    in: verifyPacket.depthMap,
-                    confidenceMap: verifyPacket.confidenceMap
-                ) ?? candDist
-                let rejWorldPos = rejDist.flatMap {
-                    ARCameraEngine.worldPosition(for: candVisionBox, distance: $0, packet: verifyPacket)
-                }
-                if let rPos = rejWorldPos {
-                    rejectedWorldPositionsForCurrentSearch.append(rPos)
+            if hasAnyModelReady {
+                let nowSuspect = Date()
+                assistantMessage = "🟡 疑似发现「\(target)」，正在 2B 精确确认..."
+                radarEngine.playSwitchCue()
+                if !isListening && nowSuspect.timeIntervalSince(lastSuspectedVoiceTime) >= 4.0 {
+                    lastSuspectedVoiceTime = nowSuspect
+                    isSpeakingNonLockStatus = true
+                    speechEngine.speak("疑似发现\(target)，正在确认。", interrupt: true)
                 }
 
-                // 【自愈修正 3D 锚点】：仅针对单品 3D 锚点执行更正，绝不误删包含多个物品的大区域文字卡！
-                let fix: (correctedAny: Bool, removedARAnchorIDs: [UUID])
-                if guidedCaptionCardID == nil {
-                    fix = spatialMemory.correctMisidentifiedAnchors(
-                        wrongTarget: target,
-                        guidedAnchorID: guidedAnchorObject?.id,
-                        nearWorldPosition: rejWorldPos,
-                        correctedTrueLabel: trueLabel
-                    )
-                } else {
-                    fix = (false, [])
-                }
-                if !fix.removedARAnchorIDs.isEmpty {
-                    cameraEngine.removeWorldAnchors(ids: Set(fix.removedARAnchorIDs))
-                }
-                let hadGuidedAnchor = (guidedAnchorObject != nil)
-                if guidedCaptionCardID == nil {
-                    guidedAnchorObject = nil
-                    anchorGuidanceBanner = nil
-                    guidedAnchorFacingMissCount = 0
-                }
-                if fix.correctedAny {
-                    syncMemoryHUD()
+                if !isTurbo08 {
+                    if case .highConfidencePass = geomVerdict {
+                        // 几何高度吻合跳过稳镜等待
+                    } else {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        guard activeSearchTarget == target, !isListening else { return }
+                        if let sharper = latestPacket {
+                            let f1 = Self.forwardVector(from: packet.cameraTransform)
+                            let f2 = Self.forwardVector(from: sharper.cameraTransform)
+                            if Self.angleDegrees(between: f1, and: f2) <= 2.5 {
+                                verifyPacket = sharper
+                            }
+                        }
+                    }
                 }
 
-                let rejImg = ScanDebugLogger.shared.saveAnnotatedSnapshot(
-                    pixelBuffer: verifyPacket.pixelBuffer,
-                    boxes: [.init(normalizedRect: normRect, label: "修正:\(trueLabel ?? v.unbiasedDescription)", accepted: false)],
-                    tag: "reject"
-                )
-                ScanDebugLogger.shared.logEvent(type: "search_verify_rejected", details: [
-                    "target": target,
-                    "rawGroundOutput": res.rawOutput,
-                    "verifyDesc": v.unbiasedDescription,
-                    "correctedAnchorTo": trueLabel ?? "removed",
-                    "anchorWasFixed": fix.correctedAny,
-                    "latencyMs": v.latencyMs,
-                    "imageFile": rejImg
-                ])
-                rejectedVisualCandidate = RejectedVisualCandidate(
+                isAnsweringScene = true
+                let verify = await mlxQA.verifyCroppedCandidate(
+                    target: target,
                     normalizedRect: normRect,
-                    reason: v.unbiasedDescription,
-                    portraitImageSize: portraitSize
+                    pixelBuffer: verifyPacket.pixelBuffer
                 )
-                lastSearchMissRemindTime = Date()
+                isAnsweringScene = false
+                guard activeSearchTarget == target, !isListening else { return }
 
-                // 修正错锚点后，立刻查空间里有没有【下一个】真正的目标锚点（比如从假垃圾桶秒切到厨房真垃圾桶！）
-                let freshTransform = latestPacket?.cameraTransform ?? verifyPacket.cameraTransform
-                if let nextAnchor = spatialMemory.findBestMatchingAnchor(named: target, currentTransform: freshTransform) {
-                    guidedAnchorObject = nextAnchor.object
-                    lastTargetWorldPos = nextAnchor.object.worldPosition
-                    lastTargetSeenTime = Date()
-                    lastAnchorGuideVoiceTime = Date()
-                    let fixNote = trueLabel.map { "这是\($0)，已修正锚点。" } ?? "这不是\(target)，已清除错锚点。"
-                    assistantMessage = "🔄 \(fixNote) 已切到下一个「\(target)」锚点：\(nextAnchor.guidance)"
-                    speechEngine.speak("\(fixNote) 另一个\(nextAnchor.guidance)。", interrupt: true)
+                guard let v = verify else {
+                    assistantMessage = "🟡 疑似目标复核中断，继续寻找「\(target)」..."
                     return
                 }
 
-                let fixSpeech: String
-                if fix.correctedAny || hadGuidedAnchor {
-                    fixSpeech = trueLabel.map { "核对这是\($0)，不是\(target)，已修正该锚点，请继续慢转重新寻找。" }
-                        ?? "核对不是\(target)，已清除错误锚点，请继续慢转重新寻找。"
-                } else {
-                    fixSpeech = "核对这是\(trueLabel ?? v.unbiasedDescription)，不是\(target)，请继续转动。"
+                if !v.confirmed {
+                    let trueLabel = ChineseObjectMap.extractBestHouseholdLabel(fromDescription: v.unbiasedDescription)
+                    let rejDist = ARCameraEngine.sampleDistanceMeters(
+                        for: candVisionBox,
+                        in: verifyPacket.depthMap,
+                        confidenceMap: verifyPacket.confidenceMap
+                    ) ?? candDist
+                    let rejWorldPos = rejDist.flatMap {
+                        ARCameraEngine.worldPosition(for: candVisionBox, distance: $0, packet: verifyPacket)
+                    }
+                    if let rPos = rejWorldPos {
+                        rejectedWorldPositionsForCurrentSearch.append(rPos)
+                    }
+                    // 2B 核验推翻 OWL 误报时，自动把这枚 512 维特征向量（2 KB，零图片）入队异步同步至 Cloudflare 多端聚合云！
+                    if isUsingOWLv2 && lastOwlEmbedding.count == 512 {
+                        CloudVectorSyncClient.shared.enqueueCorrection(
+                            wrongTarget: target,
+                            trueLabel: trueLabel ?? v.unbiasedDescription,
+                            sceneEnv: detectedEnvironmentBadge ?? preferredSceneEnvironment.shortTitle,
+                            owlScore: lastOwlScore,
+                            negScore: lastOwlNegScore,
+                            distM: rejDist,
+                            embedding512: lastOwlEmbedding
+                        )
+                        cloudQueuedVectors = CloudVectorSyncClient.shared.pendingCount
+                    }
+
+                    let fix: (correctedAny: Bool, removedARAnchorIDs: [UUID])
+                    if guidedCaptionCardID == nil {
+                        fix = spatialMemory.correctMisidentifiedAnchors(
+                            wrongTarget: target,
+                            guidedAnchorID: guidedAnchorObject?.id,
+                            nearWorldPosition: rejWorldPos,
+                            correctedTrueLabel: trueLabel
+                        )
+                    } else {
+                        fix = (false, [])
+                    }
+                    if !fix.removedARAnchorIDs.isEmpty {
+                        cameraEngine.removeWorldAnchors(ids: Set(fix.removedARAnchorIDs))
+                    }
+                    let hadGuidedAnchor = (guidedAnchorObject != nil)
+                    if guidedCaptionCardID == nil {
+                        guidedAnchorObject = nil
+                        anchorGuidanceBanner = nil
+                        guidedAnchorFacingMissCount = 0
+                    }
+                    if fix.correctedAny {
+                        syncMemoryHUD()
+                    }
+
+                    let rejImg = ScanDebugLogger.shared.saveAnnotatedSnapshot(
+                        pixelBuffer: verifyPacket.pixelBuffer,
+                        boxes: [.init(normalizedRect: normRect, label: "修正:\(trueLabel ?? v.unbiasedDescription)", accepted: false)],
+                        tag: "reject"
+                    )
+                    ScanDebugLogger.shared.logEvent(type: "search_verify_rejected", details: [
+                        "target": target,
+                        "rawGroundOutput": res.rawOutput,
+                        "verifyDesc": v.unbiasedDescription,
+                        "correctedAnchorTo": trueLabel ?? "removed",
+                        "anchorWasFixed": fix.correctedAny,
+                        "latencyMs": v.latencyMs,
+                        "imageFile": rejImg
+                    ])
+                    rejectedVisualCandidate = RejectedVisualCandidate(
+                        normalizedRect: normRect,
+                        reason: v.unbiasedDescription,
+                        portraitImageSize: portraitSize
+                    )
+                    lastSearchMissRemindTime = Date()
+
+                    let freshTransform = latestPacket?.cameraTransform ?? verifyPacket.cameraTransform
+                    if let nextAnchor = spatialMemory.findBestMatchingAnchor(named: target, currentTransform: freshTransform) {
+                        guidedAnchorObject = nextAnchor.object
+                        lastTargetWorldPos = nextAnchor.object.worldPosition
+                        lastTargetSeenTime = Date()
+                        lastAnchorGuideVoiceTime = Date()
+                        let fixNote = trueLabel.map { "核对是\($0)，已修正。" } ?? "不是\(target)。"
+                        assistantMessage = "🔄 \(fixNote) 已切到下一个「\(target)」锚点：\(nextAnchor.guidance)"
+                        isSpeakingNonLockStatus = true
+                        speechEngine.speak("\(fixNote) 另一个\(nextAnchor.guidance)。", interrupt: true)
+                        return
+                    }
+
+                    let fixSpeech: String
+                    if fix.correctedAny || hadGuidedAnchor {
+                        fixSpeech = trueLabel.map { "核对是\($0)，不是\(target)，继续找。" }
+                            ?? "核对不是\(target)，继续找。"
+                    } else {
+                        fixSpeech = "核对是\(trueLabel ?? v.unbiasedDescription)，不是\(target)。"
+                    }
+                    assistantMessage = "🛡️ \(fixSpeech)"
+                    isSpeakingNonLockStatus = true
+                    speechEngine.speak(fixSpeech, interrupt: true)
+                    return
                 }
-                assistantMessage = "🛡️ \(fixSpeech)"
-                speechEngine.speak(fixSpeech, interrupt: true)
-                return
-            }
-            if let v = verify, !v.unbiasedDescription.isEmpty {
-                verifiedLabel = v.unbiasedDescription
+
+                // 2B 精确确认通过！
+                isPreciselyConfirmed = true
+                if !v.unbiasedDescription.isEmpty {
+                    verifiedLabel = v.unbiasedDescription
+                }
+            } else {
+                // 极少数 2B 尚未就绪的情况：只允许标记为疑似，绝不冒充已确认！
+                isPreciselyConfirmed = false
             }
         }
 
         rejectedVisualCandidate = nil
+        lockedConsecutiveMisses = 0
+        suspectCandidateRect = nil
+        suspectCandidateStreak = 0
 
         // 精准命中！严格使用【检测到 normRect 的那一帧 packet】做框内前景 LiDAR + 真实底边地面射线求交！
         let visionBox = CGRect(
@@ -1598,7 +1820,8 @@ final class BlindRadarViewModel: ObservableObject {
             normRect: normRect,
             distance: displayDist,
             portraitSize: portraitSize,
-            sourceTag: "验真锁定 \(res.latencyMs)ms"
+            sourceTag: isPreciselyConfirmed ? "已确认锁定 \(res.latencyMs)ms" : "疑似候选 \(res.latencyMs)ms",
+            isPreciselyConfirmed: isPreciselyConfirmed
         )
     }
 
@@ -1664,7 +1887,8 @@ final class BlindRadarViewModel: ObservableObject {
         normRect: CGRect,
         distance: Float?,
         portraitSize: CGSize,
-        sourceTag: String
+        sourceTag: String,
+        isPreciselyConfirmed: Bool = true
     ) {
         // 1. 低通平滑，彻底消除框抖动和距离跳动
         let alpha: CGFloat = 0.35
@@ -1723,6 +1947,8 @@ final class BlindRadarViewModel: ObservableObject {
             dirLabel = vertHint.isEmpty ? "在镜头偏右" : "偏右\(vertHint)"
         }
 
+        let shouldPreemptAndAnnounceLock = !hasAnnouncedLock || isSpeakingNonLockStatus || (lockedVisualTarget == nil)
+
         // 3. 更新屏幕上可见的绿框 + 标签牌（让用户直接用肉眼确认锁的对不对！）
         lockedVisualTarget = LockedVisualTarget(
             normalizedRect: smoothRect,
@@ -1740,20 +1966,42 @@ final class BlindRadarViewModel: ObservableObject {
             distanceMeters: smoothDist
         )
 
-        // 5. 沉稳低频语音播报（冷却 ≥ 4.0 秒，绝不急躁刷屏、绝不左右反复催促！）
+        // 5. 沉稳低频语音播报：
+        // - 刚经 2B 精确确认时，立即强行截断旧的“疑似/误报/未找到”语音并播报一次“已确认找到”；
+        // - 若 6.5 秒内重复锁回同一个空间位置（<0.75m）且中间未报未找到，则静默恢复绿框与震动引导，绝不再复读“已找到”！
         let now = Date()
         let distText = smoothDist.map { $0 < 0.48 ? "伸手可及" : String(format: "约%.1f米", $0) } ?? ""
         let targetName = activeSearchTarget ?? lockedLabel
 
-        assistantMessage = "🎯 已锁定「\(lockedLabel)」· \(dirLabel)\(distText.isEmpty ? "" : " · \(distText)")"
+        assistantMessage = "🎯 已确认「\(lockedLabel)」· \(dirLabel)\(distText.isEmpty ? "" : " · \(distText)")"
 
-        if !hasAnnouncedLock {
+        if !isListening && shouldPreemptAndAnnounceLock {
+            let isSameSpotRecent: Bool = {
+                guard !isSpeakingNonLockStatus,
+                      let prevPos = lastConfirmedAnnouncementPos,
+                      let curPos = lastTargetWorldPos,
+                      now.timeIntervalSince(lastConfirmedAnnouncementTime) < 6.5 else {
+                    return false
+                }
+                return simd_distance(prevPos, curPos) < 0.75
+            }()
+
             hasAnnouncedLock = true
+            isSpeakingNonLockStatus = false
             lastVoiceUpdateTime = now
             lastVoiceSpokenDist = smoothDist
             lastVoiceSpokenZone = stableHorizontalZone
-            let spoken = buildCalmVoiceCue(target: targetName, zone: stableHorizontalZone, vertHint: vertHint, dist: smoothDist, isFirstLock: true)
-            speechEngine.speak(spoken, interrupt: true)
+
+            if !isSameSpotRecent {
+                lastConfirmedAnnouncementPos = lastTargetWorldPos
+                lastConfirmedAnnouncementTime = now
+                // 立即切断任何残留的“疑似发现 / 误报核对 / 未找到”播报，抢占播报真目标！
+                speechEngine.stop()
+                radarEngine.playLockChime()
+                let spoken = buildCalmVoiceCue(target: targetName, zone: stableHorizontalZone, vertHint: vertHint, dist: smoothDist, isFirstLock: true, isConfirmed: isPreciselyConfirmed)
+                lastSpokenAnnouncementForFeedback = spoken
+                speechEngine.speak(spoken, interrupt: true)
+            }
             return
         }
 
@@ -1784,7 +2032,8 @@ final class BlindRadarViewModel: ObservableObject {
         zone: StableHorizontalZone,
         vertHint: String,
         dist: Float?,
-        isFirstLock: Bool
+        isFirstLock: Bool,
+        isConfirmed: Bool = true
     ) -> String {
         let distPart: String
         if let d = dist {
@@ -1793,19 +2042,20 @@ final class BlindRadarViewModel: ObservableObject {
             distPart = ""
         }
         let vPart = vertHint.isEmpty ? "" : "，\(vertHint)"
+        let lockPrefix = isConfirmed ? "已确认找到\(target)" : "疑似找到\(target)"
 
         switch zone {
         case .center:
             return isFirstLock
-                ? "\(target)在镜头正前方\(distPart)\(vPart)"
+                ? "\(lockPrefix)，在镜头正前方\(distPart)\(vPart)"
                 : "已对准\(target)\(distPart)\(vPart)"
         case .left:
             return isFirstLock
-                ? "\(target)在镜头内，偏左\(distPart)\(vPart)"
+                ? "\(lockPrefix)，在镜头偏左\(distPart)\(vPart)"
                 : "偏左\(distPart)\(vPart)"
         case .right:
             return isFirstLock
-                ? "\(target)在镜头内，偏右\(distPart)\(vPart)"
+                ? "\(lockPrefix)，在镜头偏右\(distPart)\(vPart)"
                 : "偏右\(distPart)\(vPart)"
         }
     }
@@ -1819,8 +2069,12 @@ final class BlindRadarViewModel: ObservableObject {
     private func clearVisualLock() {
         lockedVisualTarget = nil
         rejectedVisualCandidate = nil
+        lockedConsecutiveMisses = 0
+        suspectCandidateRect = nil
+        suspectCandidateStreak = 0
         smoothedNormRect = nil
         smoothedDistance = nil
+        hasAnnouncedLock = false
         radarEngine.resetLockState()
         trackQueue.async { [weak self] in
             self?.lastTrackedObservation = nil
@@ -1857,6 +2111,299 @@ final class BlindRadarViewModel: ObservableObject {
         speechEngine.speak(cmd, interrupt: true)
     }
 
+    /// 1.8 秒事件驱动室外/酒店楼道自动巡航单步：
+    /// 1) 50ms 原生 1440px OCR 优先秒读酒店房号、大堂/Lobby/前台/电梯/出口指引牌（带左右方位 + 15秒去重）；
+    /// 2) 200ms OWL-v2 单次多目标扫齐来车/电动车/自行车（算单目膨胀率 TTC）+ 电梯/楼梯/玻璃门/推车/红绿灯/斑马线；
+    /// 3) 仅当发生显著移动/转向/新牌子/新路障时才唤起 2B 极简事件总结；通道畅通或返回“无”时保持绝对静音！
+    private func runOutdoorCruiseStep(packet: CameraFramePacket) async {
+        let now = Date()
+        let nowSec = CFAbsoluteTimeGetCurrent()
+        let posNow = SIMD3<Float>(packet.cameraTransform.columns.3.x, packet.cameraTransform.columns.3.y, packet.cameraTransform.columns.3.z)
+        let fwdNow = Self.forwardVector(from: packet.cameraTransform)
+
+        // 1. 50ms 1440px 定位 OCR（酒店房号 + 公共指引牌白名单）
+        let ocrBoxes = await ocrEngine.recognizePositionedText(in: packet.pixelBuffer)
+        guard isOutdoorCruiseEnabled, !isListening else { return }
+        lastCruiseOCRStrings = ocrBoxes.map { $0.text }
+
+        // 2. 200ms OWL-v2 全套交通危险与通道地标扫描 + 5~18m 单目框宽膨胀率来车 TTC
+        var hazardHits: [OWLv2CoreMLDetector.CruiseHazardHit] = []
+        if isOWLv2Ready {
+            let res = await owlv2Detector.detectCruiseHazards(pixelBuffer: packet.pixelBuffer)
+            hazardHits = res.hits
+            if res.latencyMs > 0 {
+                lastInferenceMs = res.latencyMs
+                lastInputDimsText = "640²巡航·ANE"
+                rollingFPS = 1000.0 / Double(max(1, res.latencyMs))
+            }
+        }
+        guard isOutdoorCruiseEnabled, !isListening else { return }
+
+        // 2a. 最高优先级：迎面/侧向靠近车辆/电动车/自行车/迎面行人 单目膨胀率 TTC 紧急预警（覆盖 LiDAR 5m 以外高速来车 + 迎面行人！）
+        for hit in hazardHits where hit.isMovingThreat {
+            let isPerson = (hit.label == "行人")
+            let minW: CGFloat = isPerson ? 0.16 : 0.08
+            let minExp: CGFloat = isPerson ? 0.055 : 0.035
+            let maxTTC: Double = isPerson ? 2.5 : 3.0
+            guard hit.normalizedRect.width >= minW else { continue }
+            let w = hit.normalizedRect.width
+            if let prev = prevThreatWidthByLabel[hit.label] {
+                let dt = nowSec - prev.ts
+                if dt >= 0.25 && dt <= 3.0 {
+                    let dw = w - prev.width
+                    let expansionRate = dw / CGFloat(dt)
+                    if expansionRate > minExp {
+                        let monoTTC = Double(w / expansionRate)
+                        let newStreak = prev.streak + 1
+                        prevThreatWidthByLabel[hit.label] = (w, nowSec, newStreak)
+                        if monoTTC <= maxTTC && (newStreak >= 2 || (!isPerson && w >= 0.28)),
+                           now.timeIntervalSince(lastVehicleTTCAlertTime) >= 3.2 {
+                            lastVehicleTTCAlertTime = now
+                            let dir = hit.normalizedRect.midX < 0.35 ? "左侧" : (hit.normalizedRect.midX > 0.65 ? "右侧" : "前方")
+                            let warn = isPerson ? "\(dir)有人迎面走来，注意避让！" : "小心\(dir)\(hit.label)靠近！"
+                            radarEngine.triggerCollisionWarning()
+                            collisionAlertText = "⚠️ TTC≈\(String(format: "%.1f", monoTTC))s · \(warn)"
+                            assistantMessage = "🚨 \(warn)"
+                            lastSpokenAnnouncementForFeedback = warn
+                            speechEngine.speak(warn, interrupt: true)
+                            let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(
+                                pixelBuffer: packet.pixelBuffer,
+                                boxes: [.init(normalizedRect: hit.normalizedRect, label: "\(hit.label) TTC=\(String(format: "%.1f", monoTTC))s", accepted: false)],
+                                tag: "cruise_ttc"
+                            )
+                            ScanDebugLogger.shared.logEvent(type: "cruise_ttc_alert", details: [
+                                "label": hit.label, "ttcSec": monoTTC, "width": Double(w), "dir": dir, "imageFile": img
+                            ])
+                            return
+                        }
+                    } else {
+                        prevThreatWidthByLabel[hit.label] = (w, nowSec, 0)
+                    }
+                } else {
+                    prevThreatWidthByLabel[hit.label] = (w, nowSec, 0)
+                }
+            } else {
+                prevThreatWidthByLabel[hit.label] = (w, nowSec, 1)
+            }
+        }
+
+        // 3. P0-3 三级指示牌/告示牌/门牌路由（绝不白名单乱砍景点与楼号，并能读图形箭头 + 长告示主动询问！）
+        if let signageAction = classifyCruiseSignage(from: ocrBoxes) {
+            switch signageAction {
+            case .roomNumber(let dir, let room):
+                if shouldAnnounceCruiseEvent(key: "room_\(room)", now: now, cooldown: 15.0) {
+                    let spoken = "\(dir)\(room)房"
+                    assistantMessage = "🚪 \(spoken)"
+                    lastSpokenAnnouncementForFeedback = spoken
+                    speechEngine.speak(spoken, interrupt: false)
+                    let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: "cruise_room")
+                    ScanDebugLogger.shared.logEvent(type: "cruise_sign", details: [
+                        "spoken": spoken, "ocrLines": Array(lastCruiseOCRStrings.prefix(12)), "imageFile": img
+                    ])
+                    return
+                }
+
+            case .longNotice(let dir, let title, let allLines):
+                if shouldAnnounceCruiseEvent(key: "notice_\(Self.normalizeText(title))", now: now, cooldown: 25.0) {
+                    pendingLongNoticeOCR = allLines
+                    pendingLongNoticeTime = now
+                    let distStr = zoneDepth.centerMeters.map { String(format: "%.1f米", $0) } ?? ""
+                    let spoken = "\(dir)\(distStr)有告示牌（\(title)），需要详细念吗？"
+                    assistantMessage = "📋 \(spoken)"
+                    lastSpokenAnnouncementForFeedback = spoken
+                    speechEngine.speak(spoken, interrupt: false)
+                    let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: "cruise_notice")
+                    ScanDebugLogger.shared.logEvent(type: "cruise_sign", details: [
+                        "spoken": spoken, "ocrLines": Array(allLines.prefix(15)), "imageFile": img
+                    ])
+                    return
+                }
+
+            case .directionalSign(let dir, let dedupKey, let allLines):
+                if hasAnyModelReady && shouldAnnounceCruiseEvent(key: dedupKey, now: now, cooldown: 16.0) {
+                    // 交给 2B 视觉读图 + 全量 OCR：完整看懂白色图形箭头（← → ↑）和全部目的地（沙滩/酒店大堂/恐龙乐园/水上乐园/4号楼）！
+                    lastCruiseVLMForward = fwdNow
+                    lastCruiseVLMPosition = posNow
+                    lastCruiseVLMTime = now
+                    isAnsweringScene = true
+                    let ctx = SceneQAContext(
+                        question: "这块在\(dir)的指示牌/楼栋牌上写了哪些地点或楼号？每个对应的箭头方向分别是指向左、向右还是直行？请完整用一句话念出。",
+                        searchTarget: nil,
+                        currentFrame: packet.pixelBuffer,
+                        zoneDepth: zoneDepth,
+                        ocrLines: allLines,
+                        scanTier: .fine,
+                        inspectMode: .signboardRead
+                    )
+                    let rawAns = (useStrong2BForInspection && mlxQA.hasPreloadedOnDisk(.mlxQwen3VL2B))
+                        ? await mlxQA.answerWithModel(.mlxQwen3VL2B, context: ctx)
+                        : await mlxQA.answer(context: ctx)
+                    isAnsweringScene = false
+                    guard isOutdoorCruiseEnabled, !isListening else { return }
+                    let cleaned = rawAns
+                        .replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleaned.isEmpty {
+                        assistantMessage = "🪧 \(cleaned)"
+                        lastSpokenAnnouncementForFeedback = cleaned
+                        speechEngine.speak(cleaned, interrupt: false)
+                        let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: "cruise_sign")
+                        ScanDebugLogger.shared.logEvent(type: "cruise_sign", details: [
+                            "spoken": cleaned, "ocrLines": Array(allLines.prefix(15)), "imageFile": img
+                        ])
+                        return
+                    }
+                }
+            }
+        }
+
+        // 4. P0-1 彻底根治“瞎报左右有路障/斑马线/红绿灯”：
+        // 绝不再直接裸播 OWL-v2 静态框标签！OWL 命中高置信度具体障碍/地标（>=0.36）只作为触发线索，
+        // 连同近距 LiDAR 障碍一起送给 2B 验真并说出【真实物体名称 + 左右方位 + 距离】，假框则保持静音！
+        let owlStaticCue = hazardHits.first(where: { !$0.isMovingThreat && $0.score >= 0.36 })
+        let movedDist = lastCruiseVLMPosition.map { simd_distance($0, posNow) } ?? 99.0
+        let turnedDeg = lastCruiseVLMForward.map { Self.angleDegrees(between: $0, and: fwdNow) } ?? 99.0
+        let hasNearObstacle = (zoneDepth.centerMeters ?? 9.0) <= 2.2
+        let hasInterestingOCR = !ocrBoxes.isEmpty
+        let minVLMInterval: TimeInterval = (owlStaticCue != nil || hasNearObstacle) ? 2.8 : 4.2
+        let shouldRun2B = hasAnyModelReady
+            && now.timeIntervalSince(lastCruiseVLMTime) >= minVLMInterval
+            && (owlStaticCue != nil || movedDist >= 2.2 || turnedDeg >= 28.0 || hasNearObstacle || hasInterestingOCR)
+
+        guard shouldRun2B else {
+            if isTestRetentionMode && now.timeIntervalSince(lastCruiseVLMTime) >= 5.0 {
+                lastCruiseVLMTime = now
+                let snap = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: "cruise_quiet")
+                ScanDebugLogger.shared.logEvent(type: "cruise_quiet_check", details: [
+                    "centerDistM": zoneDepth.centerMeters.map { Double($0) } ?? -1,
+                    "ocrCount": ocrBoxes.count,
+                    "imageFile": snap
+                ])
+            }
+            return
+        }
+
+        lastCruiseVLMForward = fwdNow
+        lastCruiseVLMPosition = posNow
+        lastCruiseVLMTime = now
+
+        let cueHint: String = {
+            guard let cue = owlStaticCue else { return "" }
+            let dir = cue.normalizedRect.midX < 0.35 ? "左侧" : (cue.normalizedRect.midX > 0.65 ? "右侧" : "前方")
+            return "重点核查画面\(dir)是否真有需要避让的具体障碍物或地标，务必说出真实具体名称（绝不空泛只说“路障”），如果是普通墙面或砖路则忽略。"
+        }()
+
+        isAnsweringScene = true
+        let ctx = SceneQAContext(
+            question: "巡航事件筛查：有真实障碍物（报具体物名+左中右）、岔路口、电梯口、楼栋门牌或马路对面店名才简短报一句，无事只回“无”。\(cueHint)",
+            searchTarget: nil,
+            currentFrame: packet.pixelBuffer,
+            zoneDepth: zoneDepth,
+            ocrLines: lastCruiseOCRStrings,
+            scanTier: .balanced,
+            inspectMode: .eventCruise(environment: preferredSceneEnvironment)
+        )
+        let rawAns: String
+        if useStrong2BForInspection && mlxQA.hasPreloadedOnDisk(.mlxQwen3VL2B) {
+            rawAns = await mlxQA.answerWithModel(.mlxQwen3VL2B, context: ctx)
+        } else {
+            rawAns = await mlxQA.answer(context: ctx)
+        }
+        isAnsweringScene = false
+        guard isOutdoorCruiseEnabled, !isListening else { return }
+
+        let cleaned = rawAns
+            .replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: "[", with: "")
+            .replacingOccurrences(of: "]", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let quietReplies: Set<String> = ["无", "无。", "没有", "安全", "畅通", "通道畅通", "前方通道畅通", "无障碍", "前方无障碍"]
+        let isSilent = cleaned.isEmpty
+            || quietReplies.contains(cleaned)
+            || (cleaned.count <= 10 && (cleaned.contains("畅通") || cleaned.contains("无障碍")) && !cleaned.contains("牌") && !cleaned.contains("门"))
+
+        let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: isSilent ? "cruise_silent" : "cruise_event")
+        ScanDebugLogger.shared.logEvent(type: "cruise_vlm_step", details: [
+            "silent": isSilent,
+            "answer": cleaned,
+            "owlCue": owlStaticCue?.label ?? "",
+            "ocrLines": Array(lastCruiseOCRStrings.prefix(10)),
+            "centerDistM": zoneDepth.centerMeters.map { Double($0) } ?? -1,
+            "imageFile": img
+        ])
+
+        if !isSilent && shouldAnnounceCruiseEvent(key: "vlm_\(Self.normalizeText(cleaned))", now: now, cooldown: 15.0) {
+            assistantMessage = "🧭 巡航提醒：\(cleaned)"
+            lastSpokenAnnouncementForFeedback = cleaned
+            speechEngine.speak(cleaned, interrupt: false)
+        }
+    }
+
+    private func shouldAnnounceCruiseEvent(key: String, now: Date, cooldown: TimeInterval) -> Bool {
+        cruiseRecentPhrases = cruiseRecentPhrases.filter { now.timeIntervalSince($0.value) < 30.0 }
+        if let prev = cruiseRecentPhrases[key], now.timeIntervalSince(prev) < cooldown {
+            return false
+        }
+        cruiseRecentPhrases[key] = now
+        return true
+    }
+
+    private enum CruiseSignageAction {
+        case roomNumber(dir: String, room: String)
+        case longNotice(dir: String, title: String, allLines: [String])
+        case directionalSign(dir: String, dedupKey: String, allLines: [String])
+    }
+
+    /// P0-3 三级智能路牌/告示/楼栋门牌分类器：
+    /// 1) 长篇告示牌（>=36字，如沙滩/景区/物业告示）→ 简报主题并主动询问是否详细朗读；
+    /// 2) 酒店单行房号（4-3103 / 806）→ 0ms 瞬时报出方位与房号；
+    /// 3) 多行景点/大堂/电梯/商铺/楼栋指示牌（含箭头或 4号楼 / 乐园 / 沙滩 / 大堂 / 出口 / 饭店）→ 交 2B 结合图形箭头完整报全！
+    private func classifyCruiseSignage(from lines: [PositionedOCRLine]) -> CruiseSignageAction? {
+        let validLines = lines.filter { $0.text.count >= 2 || ["<", ">", "←", "→", "↑", "↓", "《", "》"].contains($0.text) }
+        guard !validLines.isEmpty else { return nil }
+        let allTexts = validLines.map { $0.text }
+        let avgMidX = validLines.reduce(CGFloat(0)) { $0 + $1.midX } / CGFloat(validLines.count)
+        let avgDir = avgMidX < 0.34 ? "左侧" : (avgMidX > 0.66 ? "右侧" : "前方")
+        let totalChars = allTexts.joined().count
+
+        // 1. 长篇告示牌（如海边政府告示 / 收费说明 >= 36字 且包含告示/规定/提醒/注意/收费/严禁）
+        let joinedAll = allTexts.joined(separator: " ")
+        let noticeMarkers = ["告示", "公告", "通知", "提示", "规定", "严禁", "禁止", "不得", "收费", "安全防范", "温馨"]
+        if totalChars >= 36 && (validLines.count >= 4 || noticeMarkers.contains(where: { joinedAll.contains($0) })) {
+            let firstTitle = allTexts.first(where: { $0.count >= 2 && $0.count <= 14 }) ?? "文字告示"
+            return .longNotice(dir: avgDir, title: firstTitle, allLines: allTexts)
+        }
+
+        // 2. 单行酒店门牌号（如 806、1208、4-3103、A305）
+        let roomRegex = try? NSRegularExpression(pattern: #"^([A-Fa-f]|\d{1,2}-)?\d{3,4}[A-Za-z]?$"#)
+        if validLines.count <= 2 {
+            for line in validLines {
+                let clean = line.text.replacingOccurrences(of: " ", with: "")
+                let range = NSRange(clean.startIndex..<clean.endIndex, in: clean)
+                if let rx = roomRegex, rx.firstMatch(in: clean, range: range) != nil {
+                    return .roomNumber(dir: line.directionTag, room: clean)
+                }
+            }
+        }
+
+        // 3. 多行指引牌 / 景区方向牌 / 酒店楼栋牌（4号楼）/ 商铺饭店牌
+        let dirMarkers = [
+            "←", "→", "↑", "↓", "<", ">", "《", "》", "◀", "▶",
+            "大堂", "lobby", "大厅", "前台", "reception", "电梯", "elevator", "出口", "exit", "入口",
+            "卫生间", "洗手间", "wc", "楼梯", "餐厅", "乐园", "沙滩", "beach", "停车场", "号楼", "栋", "座",
+            "饭店", "海鲜", "超市", "药店", "银行", "医院", "门诊", "安检", "候车", "登机"
+        ]
+        let lowerJoined = joinedAll.lowercased()
+        let hasDirKeyword = dirMarkers.contains(where: { lowerJoined.contains($0) })
+        let hasBuildingNum = joinedAll.range(of: #"\d+\s*号楼"#, options: .regularExpression) != nil
+        if hasDirKeyword || hasBuildingNum || validLines.count >= 3 {
+            let keyText = Self.normalizeText(allTexts.prefix(4).joined())
+            guard keyText.count >= 2 else { return nil }
+            return .directionalSign(dir: avgDir, dedupKey: "sign_\(keyText.prefix(20))", allLines: allTexts)
+        }
+        return nil
+    }
+
     private func runSceneChangeStep(packet: CameraFramePacket) async {
         let fwd = simd_normalize(-SIMD3<Float>(
             packet.cameraTransform.columns.2.x,
@@ -1883,6 +2430,7 @@ final class BlindRadarViewModel: ObservableObject {
     }
 
     private func stopLiveLoop() {
+        isOutdoorCruiseEnabled = false
         isSceneChangeNarrationEnabled = false
         isSceneMappingEnabled = false
         activeSearchTarget = nil
@@ -1899,6 +2447,13 @@ final class BlindRadarViewModel: ObservableObject {
         lastMissScanForward = nil
         lastMissScanPosition = nil
         hasAnnouncedLock = false
+        isSpeakingNonLockStatus = false
+        suspectCandidateRect = nil
+        suspectCandidateStreak = 0
+        lockedConsecutiveMisses = 0
+        lastConfirmedAnnouncementPos = nil
+        lastConfirmedAnnouncementTime = .distantPast
+        lastSuspectedVoiceTime = .distantPast
         lastVoiceSpokenDist = nil
         lastVoiceSpokenZone = nil
         lastSceneAnnouncedForward = nil
@@ -2352,26 +2907,115 @@ final class BlindRadarViewModel: ObservableObject {
             }
 
             if let msg = emergencyMsg,
-               (activeSearchTarget != nil || isSceneChangeNarrationEnabled),
+               (activeSearchTarget != nil || isSceneChangeNarrationEnabled || isOutdoorCruiseEnabled),
                !isListening,
                !speechEngine.isSpeaking,
                now.timeIntervalSince(lastEmergencyVoiceTime) >= 6.5 {
                 lastEmergencyVoiceTime = now
                 speechEngine.speak(msg, interrupt: true)
             }
+
+            // 60Hz 生命安全急救层（论文标准）：① 双向/单向快速靠近 TTC；② 前方坑沟/下台阶跌落；③ 头胸悬空撞头！
+            let safetyActive = (isOutdoorCruiseEnabled || activeSearchTarget != nil || isSceneChangeNarrationEnabled) && !isListening
+            let nowSec = CFAbsoluteTimeGetCurrent()
+            if let curC = zones.centerMeters, curC >= 0.30, curC <= 4.2 {
+                if let prevD = prevCenterLiDARDist {
+                    let dt = Float(nowSec - prevCenterLiDARTime)
+                    if dt >= 0.15 && dt <= 0.80 {
+                        let vClose = (prevD - curC) / dt // 正值 = 相对靠近速度（自动合成人走+物动双向速度！）
+                        if vClose >= 0.90 && curC <= 3.5 {
+                            let ttc = curC / vClose
+                            closingThreatStreak += 1
+                            if ttc <= 2.3 && closingThreatStreak >= 2,
+                               safetyActive,
+                               now.timeIntervalSince(lastVehicleTTCAlertTime) >= 3.2 {
+                                lastVehicleTTCAlertTime = now
+                                closingThreatStreak = 0
+                                let msg = "小心前方快速靠近！"
+                                collisionAlertText = String(format: "🚨 靠近 %.1fm/s · TTC %.1fs", vClose, ttc)
+                                radarEngine.triggerCollisionWarning()
+                                lastSpokenAnnouncementForFeedback = msg
+                                speechEngine.speak(msg, interrupt: true)
+                            }
+                        } else {
+                            closingThreatStreak = 0
+                        }
+                    }
+                }
+                prevCenterLiDARDist = curC
+                prevCenterLiDARTime = nowSec
+            } else {
+                closingThreatStreak = 0
+            }
+
+            let spatialHazard = ARCameraEngine.sampleSpatialSafetyHazards(packet: packet)
+            if spatialHazard.dropoffDetected {
+                dropoffHazardStreak += 1
+                if dropoffHazardStreak >= 3 {
+                    let distHint = spatialHazard.dropoffDistanceMeters.map { String(format: "%.1f米", $0) } ?? ""
+                    collisionAlertText = "⚠️ 前方\(distHint)下台阶/坑沟（落差\(Int(spatialHazard.dropoffDropMeters * 100))cm）"
+                    radarEngine.triggerCollisionWarning()
+                    if safetyActive && now.timeIntervalSince(lastDropoffAlertTime) >= 4.0 {
+                        lastDropoffAlertTime = now
+                        let msg = "前方\(distHint)下台阶或有坑沟，停步！"
+                        lastSpokenAnnouncementForFeedback = msg
+                        speechEngine.speak(msg, interrupt: true)
+                        let snap = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: "hazard_dropoff")
+                        ScanDebugLogger.shared.logEvent(type: "hazard_dropoff", details: [
+                            "dropM": Double(spatialHazard.dropoffDropMeters),
+                            "distM": spatialHazard.dropoffDistanceMeters.map { Double($0) } ?? -1,
+                            "pitchDeg": Double(packet.pitchDegrees),
+                            "imageFile": snap
+                        ])
+                    }
+                }
+            } else {
+                dropoffHazardStreak = 0
+                if spatialHazard.downhillSlopeDetected {
+                    downhillSlopeStreak += 1
+                    if downhillSlopeStreak >= 4 && safetyActive && now.timeIntervalSince(lastDownhillAlertTime) >= 22.0 && !speechEngine.isSpeaking {
+                        lastDownhillAlertTime = now
+                        let msg = "前方下坡"
+                        assistantMessage = "↘️ \(msg)"
+                        lastSpokenAnnouncementForFeedback = msg
+                        speechEngine.speak(msg, interrupt: false)
+                    }
+                } else {
+                    downhillSlopeStreak = 0
+                }
+            }
+
+            if let ohDist = spatialHazard.overheadMeters {
+                overheadHazardStreak += 1
+                if overheadHazardStreak >= 3 {
+                    collisionAlertText = String(format: "⚠️ 上方 %.1f 米悬空防碰头", ohDist)
+                    radarEngine.triggerCollisionWarning()
+                    if safetyActive && now.timeIntervalSince(lastOverheadAlertTime) >= 4.5 {
+                        lastOverheadAlertTime = now
+                        let msg = "小心上方碰头！"
+                        lastSpokenAnnouncementForFeedback = msg
+                        speechEngine.speak(msg, interrupt: true)
+                    }
+                }
+            } else {
+                overheadHazardStreak = 0
+            }
         } else if collisionAlertText != nil {
             collisionAlertText = nil
         }
 
-        if packet.meanLuma < 20 && packet.lumaVariance < 16 {
+        // P0-5：暗光手指遮挡 + 白天近距贴物遮挡双检测（< 0.28m 且低纹理方差）
+        let isDarkBlocked = (packet.meanLuma < 20 && packet.lumaVariance < 16)
+        let isDaylightCloseBlocked = (packet.lumaVariance < 14 && (zones.centerMeters ?? 9.0) < 0.28)
+        if isDarkBlocked || isDaylightCloseBlocked {
             occludedFrameStreak += 1
-            if occludedFrameStreak >= 6 {
-                cameraCoachHint = "⚠️ 镜头被手指挡住"
-                announceCoachIfReady("镜头被挡住了。")
+            if occludedFrameStreak >= 5 {
+                cameraCoachHint = "⚠️ 镜头被遮挡"
+                announceCoachIfReady("镜头被遮挡了。")
             }
         } else {
             occludedFrameStreak = 0
-            if cameraCoachHint?.contains("手指") == true { cameraCoachHint = nil }
+            if cameraCoachHint?.contains("遮挡") == true || cameraCoachHint?.contains("手指") == true { cameraCoachHint = nil }
         }
 
         if isAutoTorchEnabled {
@@ -2408,6 +3052,30 @@ final class BlindRadarViewModel: ObservableObject {
         switch intent {
         case .stopAll:
             stopAll()
+
+        case .recordFieldFeedback(let note):
+            recordFieldFeedbackNote(note)
+
+        case .confirmReadPendingNotice:
+            if !pendingLongNoticeOCR.isEmpty && Date().timeIntervalSince(pendingLongNoticeTime) <= 25.0 {
+                let fullText = pendingLongNoticeOCR.joined(separator: "，")
+                pendingLongNoticeOCR = []
+                assistantMessage = "📋 告示全文：\(fullText)"
+                lastSpokenAnnouncementForFeedback = fullText
+                speechEngine.speak("告示写着：\(fullText)", interrupt: true)
+            } else {
+                speechEngine.speak("刚才没有待念的告示牌，你可以对准文字点精细识物。", interrupt: true)
+            }
+
+        case .rejectCurrentTarget:
+            rejectCurrentLockedTarget()
+
+        case .startOutdoorCruise:
+            if !isOutdoorCruiseEnabled {
+                toggleOutdoorCruise()
+            } else {
+                speechEngine.speak("实时巡航已在运行。", interrupt: true)
+            }
 
         case .clarifySearchTarget:
             let msg = "你想找什么物品？比如鞋子、水杯、灯开关、插座或垃圾桶。"
@@ -2646,6 +3314,10 @@ final class BlindRadarViewModel: ObservableObject {
             switch inspectMode {
             case .panoramicGuide(let env):
                 assistantMessage = "🧭 全景导览（\(env.shortTitle) · \((chosenStrongKind ?? selectedQAModel).shortTitle)）识别中..."
+            case .eventCruise(let env):
+                assistantMessage = "🚶 实时巡航（\(env.shortTitle)）筛查中..."
+            case .signboardRead:
+                assistantMessage = "🪧 指示牌完整读图中..."
             case .closeUpDetail:
                 assistantMessage = "🔍 精细识物（\((chosenStrongKind ?? selectedQAModel).shortTitle)）识别中..."
             case .voiceQuestion:
@@ -2728,6 +3400,8 @@ final class BlindRadarViewModel: ObservableObject {
         let modeTag: String = {
             switch inspectMode {
             case .panoramicGuide(let env): return "panoramic_\(env.rawValue)"
+            case .eventCruise(let env): return "cruise_\(env.rawValue)"
+            case .signboardRead: return "signboard_read"
             case .closeUpDetail: return "closeup_detail"
             case .voiceQuestion: return "voice_qa"
             }

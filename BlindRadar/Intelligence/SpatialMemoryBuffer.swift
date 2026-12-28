@@ -1250,7 +1250,24 @@ final class ScanDebugLogger {
     private let ioQueue = DispatchQueue(label: "com.jack.blindradar.debuglog", qos: .utility)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-    private let maxImages = 20
+    private let dailyRetentionSeconds: TimeInterval = 600.0   // 日常模式：仅滚动保留最近 10 分钟图片
+    private let testModeMaxDiskBytes: Int64 = 1_500_000_000   // 测试模式：全量保留（1.5GB 硬盘保底熔断，够存 3 万+ 张）
+
+    /// 双轨存图开关（默认 true = 测试全量留存模式；false = 日常 10 分钟滚动自动清理）
+    var isTestRetentionMode: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: "blindradar_test_retention_mode") == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: "blindradar_test_retention_mode")
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "blindradar_test_retention_mode")
+            ioQueue.async { [weak self] in
+                self?.pruneOldImages()
+            }
+        }
+    }
 
     private var logsDir: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -1261,6 +1278,63 @@ final class ScanDebugLogger {
 
     private var jsonlURL: URL {
         logsDir.appendingPathComponent("debug_events.jsonl")
+    }
+
+    private var feedbackJsonlURL: URL {
+        logsDir.appendingPathComponent("field_feedback.jsonl")
+    }
+
+    /// 室外/酒店楼道语音意见与报错永久归档（feedback_*.jpg 与 field_feedback.jsonl 绝不被日常清理误删！）
+    @discardableResult
+    func logFieldFeedback(
+        transcript: String,
+        lastAnnouncement: String,
+        ocrLines: [String],
+        envBadge: String,
+        zoneDepth: LiDARZoneDepth,
+        pitchDeg: Float,
+        pixelBuffer: CVPixelBuffer?
+    ) -> String {
+        let imgFile: String
+        if let pb = pixelBuffer {
+            imgFile = saveAnnotatedSnapshot(pixelBuffer: pb, boxes: [], tag: "feedback")
+        } else {
+            imgFile = ""
+        }
+        let normalizedTranscript = ChineseObjectMap.normalizeFieldFeedbackTranscript(transcript)
+        let ts = Self.tsFormatter.string(from: Date())
+        let payload: [String: Any] = [
+            "ts": ts,
+            "type": "field_feedback",
+            "transcript": normalizedTranscript,
+            "rawTranscript": transcript,
+            "lastAnnouncement": lastAnnouncement,
+            "ocrLines": Array(ocrLines.prefix(15)),
+            "envBadge": envBadge,
+            "leftDistM": zoneDepth.leftMeters.map { Double($0) } ?? -1,
+            "centerDistM": zoneDepth.centerMeters.map { Double($0) } ?? -1,
+            "rightDistM": zoneDepth.rightMeters.map { Double($0) } ?? -1,
+            "pitchDeg": Double(pitchDeg),
+            "imageFile": imgFile
+        ]
+        logEvent(type: "field_feedback", details: payload)
+        ioQueue.async { [weak self] in
+            guard let self = self,
+                  let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+                  var line = String(data: data, encoding: .utf8) else { return }
+            line.append("\n")
+            guard let lineData = line.data(using: .utf8) else { return }
+            let url = self.feedbackJsonlURL
+            let fm = FileManager.default
+            if fm.fileExists(atPath: url.path), let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: lineData)
+            } else {
+                try? lineData.write(to: url, options: .atomic)
+            }
+        }
+        return imgFile
     }
 
     private static let tsFormatter: DateFormatter = {
@@ -1383,18 +1457,198 @@ final class ScanDebugLogger {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: logsDir,
-            includingPropertiesForKeys: [.creationDateKey],
+            includingPropertiesForKeys: [.creationDateKey, .fileSizeKey],
             options: .skipsHiddenFiles
         ) else { return }
-        let jpgs = urls.filter { $0.pathExtension.lowercased() == "jpg" }
-        guard jpgs.count > maxImages else { return }
-        let sorted = jpgs.sorted { a, b in
-            let da = (try? a.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            let db = (try? b.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            return da < db
+        // 语音吐槽/报错现场图（含 "_feedback.jpg"）永久保留，绝不自动清理！
+        let jpgs = urls.filter {
+            let name = $0.lastPathComponent.lowercased()
+            return name.hasSuffix(".jpg") && !name.contains("_feedback.jpg")
         }
-        for old in sorted.prefix(jpgs.count - maxImages) {
-            try? fm.removeItem(at: old)
+        if isTestRetentionMode {
+            // 测试模式：全部保留，仅超过 1.5 GB 硬盘保底上限时清理最早批次
+            var totalBytes: Int64 = 0
+            let meta: [(url: URL, date: Date, size: Int64)] = jpgs.map { u in
+                let vals = try? u.resourceValues(forKeys: [.creationDateKey, .fileSizeKey])
+                let sz = Int64(vals?.fileSize ?? 0)
+                totalBytes += sz
+                return (u, vals?.creationDate ?? .distantPast, sz)
+            }
+            guard totalBytes > testModeMaxDiskBytes else { return }
+            let sorted = meta.sorted { $0.date < $1.date }
+            var freed: Int64 = 0
+            let targetFree = totalBytes - (testModeMaxDiskBytes * 8 / 10)
+            for item in sorted {
+                try? fm.removeItem(at: item.url)
+                freed += item.size
+                if freed >= targetFree { break }
+            }
+        } else {
+            // 日常模式：严格清理 10 分钟前的滚动图片缓存，绝不占盲人手机硬盘
+            let cutoff = Date().addingTimeInterval(-dailyRetentionSeconds)
+            for u in jpgs {
+                let date = (try? u.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
+                if date < cutoff {
+                    try? fm.removeItem(at: u)
+                }
+            }
+        }
+    }
+}
+
+/// BlindRadar Cloudflare 512 维特征异步同步客户端（离线入队 + 4G/5G/Wi-Fi 自动静默上传，零原图零隐私泄露）
+final class CloudVectorSyncClient {
+    static let shared = CloudVectorSyncClient()
+
+    private struct QueuedVectorSample: Codable {
+        let deviceId: String
+        let wrongTarget: String?
+        let trueLabel: String
+        let materialHint: String?
+        let sceneEnv: String?
+        let owlScore: Double?
+        let negScore: Double?
+        let distM: Double?
+        let vectorBase64: String
+        let createdAt: TimeInterval
+    }
+
+    private let endpointURL = URL(string: "https://blindradar-vector-sync.jackgametest.workers.dev/v1/feedback")!
+    private let queueLock = NSLock()
+    private var isFlushing = false
+
+    private var apiKey: String {
+        (Bundle.main.object(forInfoDictionaryKey: "BlindRadarSyncAPIKey") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var anonymousDeviceId: String {
+        let key = "blindradar_anon_sync_device_id"
+        if let existing = UserDefaults.standard.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let fresh = "ios-" + UUID().uuidString.lowercased()
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }
+
+    private var queueFileURL: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = base.appendingPathComponent("BlindRadarSync", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("pending_vectors.json")
+    }
+
+    var pendingCount: Int {
+        queueLock.lock()
+        defer { queueLock.unlock() }
+        return loadQueueLocked().count
+    }
+
+    /// 入队一条 512 维纠错/原型向量（仅 2 KB Base64 Float32，绝不传原图）
+    func enqueueCorrection(
+        wrongTarget: String?,
+        trueLabel: String,
+        materialHint: String? = nil,
+        sceneEnv: String? = nil,
+        owlScore: Float? = nil,
+        negScore: Float? = nil,
+        distM: Float? = nil,
+        embedding512: [Float]
+    ) {
+        guard embedding512.count == 512 else { return }
+        let b64: String = embedding512.withUnsafeBufferPointer { ptr in
+            let data = Data(bytes: ptr.baseAddress!, count: 512 * MemoryLayout<Float>.size)
+            return data.base64EncodedString()
+        }
+        let sample = QueuedVectorSample(
+            deviceId: anonymousDeviceId,
+            wrongTarget: wrongTarget,
+            trueLabel: trueLabel,
+            materialHint: materialHint,
+            sceneEnv: sceneEnv,
+            owlScore: owlScore.map { Double($0) },
+            negScore: negScore.map { Double($0) },
+            distM: distM.map { Double($0) },
+            vectorBase64: b64,
+            createdAt: Date().timeIntervalSince1970
+        )
+
+        queueLock.lock()
+        var items = loadQueueLocked()
+        items.append(sample)
+        if items.count > 200 {
+            items = Array(items.suffix(200))
+        }
+        saveQueueLocked(items)
+        queueLock.unlock()
+
+        flushAsync()
+    }
+
+    func flushAsync() {
+        let key = apiKey
+        guard !key.isEmpty else { return }
+        queueLock.lock()
+        if isFlushing {
+            queueLock.unlock()
+            return
+        }
+        let batch = Array(loadQueueLocked().prefix(16))
+        if batch.isEmpty {
+            queueLock.unlock()
+            return
+        }
+        isFlushing = true
+        queueLock.unlock()
+
+        Task.detached(priority: .background) { [weak self] in
+            guard let self = self else { return }
+            defer {
+                self.queueLock.lock()
+                self.isFlushing = false
+                self.queueLock.unlock()
+            }
+            do {
+                let payload = ["samples": batch]
+                let body = try JSONEncoder().encode(payload)
+                var req = URLRequest(url: self.endpointURL)
+                req.httpMethod = "POST"
+                req.timeoutInterval = 12.0
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue(key, forHTTPHeaderField: "X-API-Key")
+                req.httpBody = body
+
+                let (_, resp) = try await URLSession.shared.data(for: req)
+                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    self.queueLock.lock()
+                    var current = self.loadQueueLocked()
+                    let dropN = min(batch.count, current.count)
+                    current.removeFirst(dropN)
+                    self.saveQueueLocked(current)
+                    let hasMore = !current.isEmpty
+                    self.queueLock.unlock()
+                    if hasMore {
+                        self.flushAsync()
+                    }
+                }
+            } catch {
+                // 离线或弱网时静默保留在本地队列，下次连网自动补发
+            }
+        }
+    }
+
+    private func loadQueueLocked() -> [QueuedVectorSample] {
+        guard let data = try? Data(contentsOf: queueFileURL),
+              let items = try? JSONDecoder().decode([QueuedVectorSample].self, from: data) else {
+            return []
+        }
+        return items
+    }
+
+    private func saveQueueLocked(_ items: [QueuedVectorSample]) {
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: queueFileURL, options: .atomic)
         }
     }
 }

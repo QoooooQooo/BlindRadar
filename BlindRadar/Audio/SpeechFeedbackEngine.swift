@@ -94,8 +94,11 @@ final class SpeechFeedbackEngine: NSObject, AVSpeechSynthesizerDelegate {
                 return
             }
 
-            if interrupt && self.synthesizer.isSpeaking {
+            if interrupt {
+                // 无条件立即清空队列并截断当前播报（防止 iOS AVSpeechSynthesizer 刚入队但 isSpeaking 尚未变 true 时漏截断！）
                 self.synthesizer.stopSpeaking(at: .immediate)
+                self.isSpeaking = false
+                self.onSpeakingStateChanged?(false)
             }
 
             let utterance = AVSpeechUtterance(string: clean)

@@ -19,6 +19,16 @@ final class OWLv2CoreMLDetector {
         let objectnessScore: Float
         let latencyMs: Int
         let inputSizeDesc: String
+        let embedding: [Float]          // 该候选框对应的 512 维 L2 归一化视觉特征向量（用于离线/云端纠错与动态样本库）
+    }
+
+    /// 室外/酒店楼道 1.8 秒自动巡航单帧多目标极速扫描命中结果（单次 ANE 前向同步扫全套交通危险与通道地标！）
+    struct CruiseHazardHit {
+        let label: String
+        let normalizedRect: CGRect
+        let score: Float
+        let isMovingThreat: Bool        // 汽车 / 电动车 / 自行车（用于单目膨胀率 TTC 迎面来车预测）
+        let embedding: [Float]
     }
 
     private struct VocabFile: Decodable {
@@ -371,8 +381,24 @@ final class OWLv2CoreMLDetector {
                     hardNegScore: 0,
                     objectnessScore: 0,
                     latencyMs: ms,
-                    inputSizeDesc: dims
+                    inputSizeDesc: dims,
+                    embedding: []
                 )
+            }
+
+            // 提取最佳候选格子的 512 维视觉特征并做 L2 归一化（2 KB 向量，供本地与 Cloudflare 纠错去重）
+            var rawEmbed = [Float](repeating: 0, count: dim)
+            let eBase = bestIdx * dim
+            var normSq: Float = 0
+            for d in 0 ..< dim {
+                let v = embedsF[eBase + d]
+                rawEmbed[d] = v
+                normSq += v * v
+            }
+            let norm = sqrt(normSq)
+            if norm > 1e-6 {
+                let inv = 1.0 / norm
+                for d in 0 ..< dim { rawEmbed[d] *= inv }
             }
 
             return DetectionHit(
@@ -382,11 +408,163 @@ final class OWLv2CoreMLDetector {
                 hardNegScore: bestNegProb,
                 objectnessScore: bestObjProb,
                 latencyMs: ms,
-                inputSizeDesc: dims
+                inputSizeDesc: dims,
+                embedding: rawEmbed
             )
         } catch {
             print("[BlindRadar] OWLv2 predict error=\(error)")
             return nil
+        }
+    }
+
+    /// 室外/酒店楼道自动巡航单次 ANE 多目标扫描（~200ms 一次扫齐汽车/电动车/自行车/红绿灯/斑马线/电梯/楼梯/玻璃门/出口/障碍车！）
+    func detectCruiseHazards(pixelBuffer: CVPixelBuffer) async -> (hits: [CruiseHazardHit], latencyMs: Int) {
+        guard isReady else { return ([], 0) }
+        return await withCheckedContinuation { continuation in
+            inferQueue.async { [weak self] in
+                guard let self = self else {
+                    continuation.resume(returning: ([], 0))
+                    return
+                }
+                let res = self.runCruiseHazardsSync(pixelBuffer: pixelBuffer)
+                continuation.resume(returning: res)
+            }
+        }
+    }
+
+    private func runCruiseHazardsSync(pixelBuffer: CVPixelBuffer) -> (hits: [CruiseHazardHit], latencyMs: Int) {
+        guard let model = mlModel, !queryEmbeddings.isEmpty else { return ([], 0) }
+        let start = CFAbsoluteTimeGetCurrent()
+        // P0-1 & P0-5 修复：
+        // 1) 把“行人”加入动态靠近追踪（补上迎面行人提醒）；
+        // 2) 彻底剔除空泛易乱框大理石墙的“路障”类，只留具体物理对象；
+        // 3) 补齐 neg_indices 硬负样本压制 + 抬高置信度门槛，绝不再把砖路框成斑马线、把门禁盒框成红绿灯！
+        let movingTargets: Set<String> = ["汽车", "电动车", "自行车", "摩托车", "公交车", "行人"]
+        let cruiseTargets: [String] = [
+            "汽车", "电动车", "自行车", "行人",
+            "红绿灯", "斑马线", "电梯", "楼梯", "安全出口", "玻璃门",
+            "推车", "锥桶", "柱子"
+        ]
+        var qRows: [Int] = []
+        var entryRowRanges: [(entry: VocabFile.Entry, posStart: Int, posCount: Int, negStart: Int, negCount: Int)] = []
+        for t in cruiseTargets {
+            if let e = matchEntry(for: t), !e.pos_indices.isEmpty {
+                let ps = qRows.count
+                qRows.append(contentsOf: e.pos_indices)
+                let ns = qRows.count
+                qRows.append(contentsOf: e.neg_indices)
+                entryRowRanges.append((e, ps, e.pos_indices.count, ns, e.neg_indices.count))
+            }
+        }
+        guard !qRows.isEmpty, let (paddedBuf, activeW, activeH) = makePadded960PixelBuffer(from: pixelBuffer) else {
+            return ([], 0)
+        }
+
+        do {
+            let output = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+                "image": MLFeatureValue(pixelBuffer: paddedBuf)
+            ]))
+            guard let boxesArr = output.featureValue(for: "pred_boxes")?.multiArrayValue,
+                  let embedsArr = output.featureValue(for: "image_class_embeds")?.multiArrayValue,
+                  let scaleArr = output.featureValue(for: "logit_scale")?.multiArrayValue,
+                  let shiftArr = output.featureValue(for: "logit_shift")?.multiArrayValue else {
+                return ([], 0)
+            }
+
+            let nPatches = numPatches
+            let dim = embedDim
+            let m = qRows.count
+            var qMat = [Float](repeating: 0, count: m * dim)
+            for (row, qIdx) in qRows.enumerated() {
+                guard qIdx >= 0 && qIdx < numQueries else { continue }
+                let src = qIdx * dim
+                let dst = row * dim
+                for d in 0 ..< dim { qMat[dst + d] = queryEmbeddings[src + d] }
+            }
+
+            let embedsF = extractFloat32Array(embedsArr, expectedCount: nPatches * dim)
+            let boxesF = extractFloat32Array(boxesArr, expectedCount: nPatches * 4)
+            let scaleF = extractFloat32Array(scaleArr, expectedCount: nPatches)
+            let shiftF = extractFloat32Array(shiftArr, expectedCount: nPatches)
+
+            var dots = [Float](repeating: 0, count: nPatches * m)
+            embedsF.withUnsafeBufferPointer { aPtr in
+                qMat.withUnsafeBufferPointer { bPtr in
+                    dots.withUnsafeMutableBufferPointer { cPtr in
+                        cblas_sgemm(
+                            CblasRowMajor, CblasNoTrans, CblasTrans,
+                            Int32(nPatches), Int32(m), Int32(dim),
+                            1.0, aPtr.baseAddress!, Int32(dim),
+                            bPtr.baseAddress!, Int32(dim),
+                            0.0, cPtr.baseAddress!, Int32(m)
+                        )
+                    }
+                }
+            }
+
+            let invW = 1.0 / activeW
+            let invH = 1.0 / activeH
+            var hits: [CruiseHazardHit] = []
+            for item in entryRowRanges {
+                let isThreat = movingTargets.contains(item.entry.canonical)
+                let minScore: Float = isThreat ? 0.30 : 0.36
+                var bestIdx = -1
+                var bestProb: Float = 0
+                var bestRect: CGRect = .zero
+                for i in 0 ..< nPatches {
+                    let rowBase = i * m
+                    let sc = scaleF[i]
+                    let sh = shiftF[i]
+                    var maxPosLogit: Float = -1e9
+                    for p in item.posStart ..< (item.posStart + item.posCount) {
+                        let logit = (dots[rowBase + p] + sh) * sc
+                        if logit > maxPosLogit { maxPosLogit = logit }
+                    }
+                    let prob = sigmoidFast(maxPosLogit)
+                    if prob < minScore || prob <= bestProb { continue }
+
+                    // 严格硬负样本对比压制（杜绝人字砖路当斑马线、墙面当障碍、门禁黑盒当红绿灯！）
+                    if item.negCount > 0 {
+                        var maxNegLogit: Float = -1e9
+                        for n in item.negStart ..< (item.negStart + item.negCount) {
+                            let logit = (dots[rowBase + n] + sh) * sc
+                            if logit > maxNegLogit { maxNegLogit = logit }
+                        }
+                        let negProb = sigmoidFast(maxNegLogit)
+                        if negProb >= prob * 0.92 && negProb >= 0.16 {
+                            continue
+                        }
+                    }
+
+                    let bBase = i * 4
+                    let cx = boxesF[bBase] * invW
+                    let cy = boxesF[bBase + 1] * invH
+                    let bw = boxesF[bBase + 2] * invW
+                    let bh = boxesF[bBase + 3] * invH
+                    guard cx >= 0.02, cx <= 0.98, cy >= 0.02, cy <= 0.98, bw >= 0.03, bh >= 0.03, bw * bh <= 0.85 else { continue }
+                    let x1 = max(0.0, min(1.0, CGFloat(cx - bw * 0.5)))
+                    let y1 = max(0.0, min(1.0, CGFloat(cy - bh * 0.5)))
+                    let x2 = max(0.0, min(1.0, CGFloat(cx + bw * 0.5)))
+                    let y2 = max(0.0, min(1.0, CGFloat(cy + bh * 0.5)))
+                    bestIdx = i
+                    bestProb = prob
+                    bestRect = CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
+                }
+                if bestIdx >= 0 {
+                    hits.append(CruiseHazardHit(
+                        label: item.entry.canonical,
+                        normalizedRect: bestRect,
+                        score: bestProb,
+                        isMovingThreat: isThreat,
+                        embedding: []
+                    ))
+                }
+            }
+            hits.sort { $0.score > $1.score }
+            let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000.0)
+            return (hits, ms)
+        } catch {
+            return ([], 0)
         }
     }
 

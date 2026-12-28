@@ -116,7 +116,7 @@ struct ContentView: View {
                                         .clipShape(Circle())
                                 }
 
-                                if vm.activeSearchTarget != nil || vm.isSceneChangeNarrationEnabled || vm.isSceneMappingEnabled {
+                                if vm.activeSearchTarget != nil || vm.isOutdoorCruiseEnabled || vm.isSceneChangeNarrationEnabled || vm.isSceneMappingEnabled {
                                     Button {
                                         vm.stopAll()
                                     } label: {
@@ -607,6 +607,23 @@ struct ContentView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
                 Button {
+                    vm.toggleOutdoorCruise()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: vm.isOutdoorCruiseEnabled ? "figure.walk.motion" : "figure.walk")
+                            .font(.system(size: 10, weight: .bold))
+                        Text(vm.isOutdoorCruiseEnabled ? "🚶巡航中" : "🚶实时巡航")
+                            .font(.system(size: 10, weight: .bold))
+                    }
+                    .foregroundColor(vm.isOutdoorCruiseEnabled ? .black : .white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(vm.isOutdoorCruiseEnabled ? Color.green : Color.orange.opacity(0.92))
+                    .cornerRadius(8)
+                }
+                .accessibilityLabel(vm.isOutdoorCruiseEnabled ? "关闭实时安全巡航" : "开启实时安全巡航")
+
+                Button {
                     vm.toggleOWLv2FastDetector()
                 } label: {
                     Text(vm.isOWLv2Ready ? (vm.useOWLv2FastDetector ? "🦉OWL-v2·开" : "🦉OWL-v2·关") : "🦉OWL未装")
@@ -738,39 +755,6 @@ struct ContentView: View {
                     .background(vm.isSceneChangeNarrationEnabled ? Color.green : Color.purple.opacity(0.85))
                     .cornerRadius(8)
                 }
-
-                ForEach(SceneQAModelKind.allCases) { kind in
-                    let state = vm.vlmState(for: kind)
-                    let isReady = (state == .ready)
-                    let isPrimary = (vm.selectedQAModel == kind)
-
-                    Button {
-                        vm.selectOrLoadVLM(kind)
-                    } label: {
-                        HStack(spacing: 4) {
-                            if state.isDownloading {
-                                ProgressView()
-                                    .scaleEffect(0.6)
-                                    .tint(isPrimary ? .black : .white)
-                            }
-                            Text(kind.shortTitle)
-                                .font(.system(size: 10, weight: .bold))
-                            if isReady {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 9))
-                            }
-                        }
-                        .foregroundColor(isReady ? .black : .white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(isReady ? Color.cyan : Color.black.opacity(0.62))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(isPrimary ? Color.white : Color.white.opacity(0.25), lineWidth: isPrimary ? 1.2 : 0.8)
-                        )
-                        .cornerRadius(8)
-                    }
-                }
             }
         }
     }
@@ -876,8 +860,9 @@ struct ContentView: View {
 
     private var statusDotColor: Color {
         if vm.isSceneMappingEnabled { return .teal }
+        if vm.isOutdoorCruiseEnabled { return .green }
         if vm.activeSearchTarget != nil { return .orange }
-        if vm.isSceneChangeNarrationEnabled { return .green }
+        if vm.isSceneChangeNarrationEnabled { return .mint }
         if vm.isDualCascadeActive { return .cyan }
         return .yellow
     }
@@ -885,6 +870,9 @@ struct ContentView: View {
     private var headerTitle: String {
         if vm.isSceneMappingEnabled {
             return "📝 空间文字建图（已记 \(vm.captionCards.count) 视角）"
+        }
+        if vm.isOutdoorCruiseEnabled {
+            return "🚶 实时安全巡航（1.8s事件 · 来车/坑沟守护）"
         }
         if let target = vm.activeSearchTarget {
             return vm.guidedAnchorObject != nil ? "🧭 空间文字直导：\(target)" : "🔍 静默寻物：\(target)"
@@ -934,16 +922,35 @@ struct ContentView: View {
             .background(Color.black.opacity(0.78))
             .cornerRadius(11)
 
-            // 物理隔离的两大强模型独立功能按钮：左=全景导览（室内房间/建筑导视/室外避障），右=精细识物/读文字（遥控器/剃须刀/水杯/药盒）
-            HStack(spacing: 6) {
+            // 物理彻底分离的三大主功能入口：左=连续实时巡航（1.8秒事件+来车/坑沟），中=单次看前方，右=精细识物/读字
+            HStack(spacing: 5) {
+                Button {
+                    vm.toggleOutdoorCruise()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: vm.isOutdoorCruiseEnabled ? "stop.fill" : "figure.walk")
+                            .font(.system(size: 12, weight: .bold))
+                        Text(vm.isOutdoorCruiseEnabled ? "⏹ 巡航中" : "🚶 实时巡航")
+                            .font(.system(size: 11, weight: .bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundColor(vm.isOutdoorCruiseEnabled ? .black : .white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(vm.isOutdoorCruiseEnabled ? Color.green : Color.orange.opacity(0.92))
+                    .cornerRadius(10)
+                }
+                .accessibilityLabel(vm.isOutdoorCruiseEnabled ? "关闭室外与楼道实时巡航" : "开启室外与楼道实时巡航")
+                .accessibilityHint("每1.8秒自动静默监测路障、来车、坑沟、门牌与电梯指引牌，无事静音")
+
                 Button {
                     vm.runPanoramicGuide()
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "safari.fill")
-                            .font(.system(size: 13, weight: .bold))
-                        Text(vm.detectedEnvironmentBadge != nil ? "全景导览(\(vm.detectedEnvironmentBadge!))" : "🧭 全景导览")
                             .font(.system(size: 12, weight: .bold))
+                        Text("🧭 单次看前方")
+                            .font(.system(size: 11, weight: .bold))
                             .lineLimit(1)
                     }
                     .foregroundColor(.white)
@@ -952,17 +959,17 @@ struct ContentView: View {
                     .background(Color.purple.opacity(0.92))
                     .cornerRadius(10)
                 }
-                .accessibilityLabel("全景导览")
-                .accessibilityHint("先判断室内房间、建筑内部或室外户外，再播报空间布局、门牌电梯或户外避障与招牌")
+                .accessibilityLabel("单次看前方全景导览")
+                .accessibilityHint("手动触发一次当前画面全景描述，与连续巡航完全分开")
 
                 Button {
                     vm.runCloseUpDetailInspect()
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "sparkle.magnifyingglass")
-                            .font(.system(size: 13, weight: .bold))
-                        Text("🔍 精细识物 / 读字")
                             .font(.system(size: 12, weight: .bold))
+                        Text("🔍 精细识物")
+                            .font(.system(size: 11, weight: .bold))
                             .lineLimit(1)
                     }
                     .foregroundColor(.white)
@@ -1018,7 +1025,7 @@ struct ContentView: View {
             }
 
             HStack(spacing: 6) {
-                if vm.activeSearchTarget != nil || vm.isSceneChangeNarrationEnabled || vm.isSceneMappingEnabled {
+                if vm.activeSearchTarget != nil || vm.isOutdoorCruiseEnabled || vm.isSceneChangeNarrationEnabled || vm.isSceneMappingEnabled {
                     Button {
                         if vm.isSceneMappingEnabled {
                             vm.toggleSceneMapping()
@@ -1032,7 +1039,7 @@ struct ContentView: View {
                             Text(
                                 vm.isSceneMappingEnabled
                                     ? "完成建图(\(vm.voxelNodes.count)格)"
-                                    : (vm.activeSearchTarget != nil ? "停找「\(vm.activeSearchTarget!)」" : "停播报")
+                                    : (vm.isOutdoorCruiseEnabled ? "停巡航" : (vm.activeSearchTarget != nil ? "停找「\(vm.activeSearchTarget!)」" : "停播报"))
                             )
                                 .font(.system(size: 13, weight: .bold))
                                 .lineLimit(1)
@@ -1052,8 +1059,8 @@ struct ContentView: View {
                     HStack(spacing: 6) {
                         Image(systemName: vm.isListening ? "waveform.circle.fill" : "mic.fill")
                             .font(.system(size: 15, weight: .bold))
-                        Text(vm.isListening ? "正在听你说..." : "说话（找xx · 读xx · 看xx · 停）")
-                            .font(.system(size: 13, weight: .bold))
+                        Text(vm.isListening ? "正在听你说..." : "说话（找xx · 记录问题 · 不是这个 · 停）")
+                            .font(.system(size: 12, weight: .bold))
                             .lineLimit(1)
                     }
                     .foregroundColor(.black)
@@ -1100,28 +1107,43 @@ struct ContentView: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    vm.toggleOutdoorCruise()
+                } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: vm.isOutdoorCruiseEnabled ? "stop.fill" : "figure.walk").font(.system(size: 19, weight: .bold))
+                        Text(vm.isOutdoorCruiseEnabled ? "停止巡航" : "实时巡航").font(.system(size: 13, weight: .bold))
+                    }
+                    .foregroundColor(vm.isOutdoorCruiseEnabled ? .black : .white)
+                    .frame(maxWidth: .infinity, minHeight: 62)
+                    .background(vm.isOutdoorCruiseEnabled ? Color.green : Color.orange.opacity(0.92))
+                    .cornerRadius(14)
+                }
+                .accessibilityLabel(vm.isOutdoorCruiseEnabled ? "停止实时安全巡航" : "开启室外与楼道实时安全巡航")
+                .accessibilityHint("每1.8秒静默扫描障碍、来车、坑沟、门牌与电梯指引，无事静音")
+
                 Button {
                     vm.runPanoramicGuide()
                 } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: "safari.fill").font(.system(size: 20, weight: .bold))
-                        Text("全景导览").font(.system(size: 14, weight: .bold))
+                        Image(systemName: "safari.fill").font(.system(size: 19, weight: .bold))
+                        Text("单次看前方").font(.system(size: 13, weight: .bold))
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity, minHeight: 62)
                     .background(Color.purple.opacity(0.92))
                     .cornerRadius(14)
                 }
-                .accessibilityLabel("全景导览")
-                .accessibilityHint("自动识别室内房间、建筑内部或室外户外，播报空间布局、门牌电梯或户外避障与招牌")
+                .accessibilityLabel("单次看前方")
+                .accessibilityHint("单点触发一次完整画面描述，与连续巡航分开")
 
                 Button {
                     vm.runCloseUpDetailInspect()
                 } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: "sparkle.magnifyingglass").font(.system(size: 20, weight: .bold))
-                        Text("精细识物/读字").font(.system(size: 14, weight: .bold))
+                        Image(systemName: "sparkle.magnifyingglass").font(.system(size: 19, weight: .bold))
+                        Text("精细识物").font(.system(size: 13, weight: .bold))
                     }
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity, minHeight: 62)

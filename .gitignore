@@ -15,3 +15,8 @@ __pycache__/
 DebugLogs/
 Dataset/
 scripts/owlv2/export/
+.dev.vars
+.env
+.env.*
+node_modules/
+.wrangler/

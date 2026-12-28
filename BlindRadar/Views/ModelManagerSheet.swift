@@ -43,10 +43,32 @@ struct ModelManagerSheet: View {
                 Section(header: Text("盲人安全守护与硬件控制")) {
                     Toggle("实体音量键盲操（关闭即可正常调音量）", isOn: $vm.isVolumeKeyBlindControlEnabled)
                         .font(.subheadline)
-                    Toggle("LiDAR 上半身防撞护盾（< 0.72m 沉重震动）", isOn: $vm.isCollisionShieldEnabled)
+                    Toggle("LiDAR 防撞/来车TTC/坑沟跌落/防碰头守护", isOn: $vm.isCollisionShieldEnabled)
                         .font(.subheadline)
                     Toggle("暗光自动微亮补光灯（防黑屋看不清）", isOn: $vm.isAutoTorchEnabled)
                         .font(.subheadline)
+                }
+
+                // 4. 室外实测数据留存 & Cloudflare 向量同步
+                Section(header: Text("实测存图策略 & Cloudflare 特征同步"), footer: Text("测试模式全量留存所有巡航帧与语音报错图（上限 1.5GB 熔断）；关闭后自动切回日常模式，仅滚动保留最近 10 分钟图片，绝不占盲人手机硬盘。")) {
+                    Toggle("🧪 测试全量存图（关=日常10分钟自动清理）", isOn: $vm.isTestRetentionMode)
+                        .font(.subheadline)
+                    HStack {
+                        Text("已录语音实测反馈")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(vm.fieldFeedbackCount) 条")
+                            .font(.caption.monospaced())
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("待同步 512 维纠错向量")
+                            .font(.subheadline)
+                        Spacer()
+                        Text("\(vm.cloudQueuedVectors) 条")
+                            .font(.caption.monospaced())
+                            .foregroundColor(.secondary)
+                    }
                 }
             }
             .navigationTitle("视觉大模型与安全设置")

@@ -448,18 +448,39 @@ final class MLXFastVLMProvider: SceneQAProvider {
     /// 随后绑定 ARKit 相机 3D 位姿与 LiDAR 三区深度存为「空间文字记忆卡」，寻物时 0.1ms 先搜文字再空间直导！
     /// 【冻结高清原图快照（1080×1920 竖屏 sRGB，完全脱离 ARFrame 缓冲池！）】
     /// 建图停顿 3 秒期间，整张高清图 + 3 块等效 1536px 局部切片全部复用这张冻结原图，彻底杜绝手抖错帧与缓冲池卡死！
+    /// 统一双端光照补偿：暗屋提亮 + 室外强光/反光过曝压制（保护逆光门牌、招牌、浅色障碍细节！）
+    private func applyLightingCompensation(_ image: CIImage, pixelBuffer: CVPixelBuffer, strongDarkBoost: Bool) -> CIImage {
+        let (meanLuma, _) = ARCameraEngine.sampleLumaStats(from: pixelBuffer)
+        let overRatio = ARCameraEngine.sampleOverexposedRatio(from: pixelBuffer)
+        var out = image
+        if overRatio >= 0.08 {
+            // 室外强光/玻璃高光压制：压回过曝高光细节并轻拉暗部阴影
+            let highlightAmt: Double = overRatio >= 0.22 ? 0.25 : 0.42
+            out = out.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputHighlightAmount": highlightAmt,
+                "inputShadowAmount": 0.18
+            ])
+            if overRatio >= 0.20 {
+                out = out.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: -0.35])
+            }
+        } else if strongDarkBoost && meanLuma < 55 {
+            let evBoost: Double = meanLuma < 28 ? 0.9 : 0.5
+            out = out.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: evBoost])
+            out = out.applyingFilter("CIHighlightShadowAdjust", parameters: [
+                "inputShadowAmount": 0.65,
+                "inputHighlightAmount": 1.0
+            ])
+        } else if !strongDarkBoost && meanLuma < 38 {
+            let evBoost: Double = meanLuma < 24 ? 0.9 : 0.45
+            out = out.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: evBoost])
+        }
+        return out
+    }
+
     func detachFullPortraitCGImage(from pixelBuffer: CVPixelBuffer) -> CGImage? {
         autoreleasepool {
-            let (meanLuma, _) = ARCameraEngine.sampleLumaStats(from: pixelBuffer)
             var image = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
-            if meanLuma < 55 {
-                let evBoost: Double = meanLuma < 28 ? 0.9 : 0.5
-                image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: evBoost])
-                image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                    "inputShadowAmount": 0.65,
-                    "inputHighlightAmount": 1.0
-                ])
-            }
+            image = applyLightingCompensation(image, pixelBuffer: pixelBuffer, strongDarkBoost: true)
             let rect = image.extent.integral
             guard rect.width > 32, rect.height > 32 else { return nil }
             return ciContext.createCGImage(image, from: rect, format: .RGBA8, colorSpace: srgbColorSpace)
@@ -1613,6 +1634,10 @@ final class MLXFastVLMProvider: SceneQAProvider {
             }
         case .panoramicGuide:
             resizeSide = availableMemoryMB >= 650 ? max(context.scanTier.imageLongSide, 768) : 576
+        case .eventCruise:
+            resizeSide = availableMemoryMB >= 700 ? 768 : 576
+        case .signboardRead:
+            resizeSide = availableMemoryMB >= 750 ? 960 : 768
         case .voiceQuestion:
             resizeSide = context.scanTier.imageLongSide
         }
@@ -1621,8 +1646,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
         let ocrHint = context.ocrLines.isEmpty ? "" : "（1440px高清OCR文字：\(context.ocrLines.prefix(14).joined(separator: " / "))）"
         let openSpaceHint: String = {
             let vals = [context.zoneDepth.leftMeters, context.zoneDepth.centerMeters, context.zoneDepth.rightMeters].compactMap { $0 }
-            if vals.isEmpty { return "（LiDAR参考：前方超过5米空旷或远景）" }
-            if let maxD = vals.max(), maxD >= 4.2 { return "（LiDAR参考：偏开阔中远景，最大\(String(format: "%.1f", maxD))米）" }
+            if vals.isEmpty { return "（LiDAR参考：无5米内近距数据，远景一律说“远处”，严禁瞎编几米！）" }
+            if let maxD = vals.max(), maxD >= 4.2 { return "（LiDAR参考：偏开阔中远景，超过4米无实测数据请说“远处”）" }
             if let minD = vals.min(), minD <= 1.2 { return "（LiDAR参考：近距环境，最近\(String(format: "%.1f", minD))米）" }
             return ""
         }()
@@ -1652,61 +1677,83 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 switch env {
                 case .auto:
                     prompt = """
-                    你是纯离线盲人空间导航助手（严禁编号、严禁重复句子、严禁描述路面/地板/墙面材质，切勿把反光误认成玻璃）。
-                    第1行只输出一个场景标签：[居家/酒店] 或 [交通/客舱] 或 [写字楼/图书馆] 或 [商场/超市/餐厅] 或 [医院/银行] 或 [车库/电梯/通道] 或 [室外道路]。
-                    第2行严格按该场景规则用一句简洁中文（45字内，说完即止，不说“这是一个房间”废话）：
-                    - [居家/酒店]：报左中右家具布局、前方通道畅通度、门窗与酒店房卡/开关/设施方位。
-                    - [交通/客舱]：优先结合OCR念登机口/检票口/站台/座位号/方向箭头，再报安检口、闸机、屏蔽门、隔离带、扶梯/直梯、车厢卫生间或小桌板方位。
-                    - [写字楼/图书馆]：优先结合OCR念楼层索引牌、高低区电梯分组、公司铭牌、会议室门牌或图书馆书架分区，再报门禁闸机、玻璃隔断与通道障碍。
-                    - [商场/超市/餐厅]：优先结合OCR念商铺/餐饮招牌、货架分区、楼层导览、卫生间/电梯/出口方向，重点预警玻璃门、促销立牌、中庭护栏、冷柜、收银台、扶梯口与行人。
-                    - [医院/银行]：优先结合OCR念科室诊室门牌、放射科铅门、叫号屏、取药/采血/柜台窗口，再报挂号机、取号机、分诊台与轮椅坡道。
-                    - [车库/电梯/通道]：优先结合OCR念电梯楼层数字/按钮方位、车库分区柱号（如B2-A区）、电梯厅入口、防火门、缴费码或单元楼栋号，再报减速带、立柱、充电桩、车辆与台阶。
-                    - [室外道路]：优先报前方路障、台阶、斑马线、红绿灯、无障碍坡道、车辆/电动车/行人及距离，再结合OCR报门脸店名、路牌、景区路标或电话。
+                    你是离线盲人导航员。直接用中文口语回答，严禁复述提示词、严禁编号、严禁重复、严禁描述地面/路面/墙面材质、严禁凭空串联画面外物体。
+                    第1行只写一个标签：[居家/酒店] 或 [交通/客舱] 或 [写字楼/图书馆] 或 [商场/超市/餐厅] 或 [医院/银行] 或 [车库/电梯/通道] 或 [室外道路]。
+                    第2行45字内直接报关键事实：
+                    - 障碍物必须说具体名称（如石墩、水泥桶、护栏、电动车、推车）和左/正前/右方位，严禁笼统只说“有路障”；
+                    - 遇到岔路/拐角必报“前方岔路”或“可左右转”；
+                    - 商铺/饭店若隔着马路，必须明确说“马路对面”并尽量念全OCR里的各家店名；
+                    - 路牌/楼栋牌要连同牌子自身左右位置和箭头指向一并念清；
+                    - 超过5米无LiDAR测距一律说“远处”，绝不编造米数；看不清别瞎猜玻璃窗或车辆。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .homeHotel:
                     prompt = """
-                    [居家/酒店]盲人空间导览（42字内，一句自然口语，严禁编号、严禁重复、严禁描述地板或墙面材质）。
-                    直接报左中右主要家具或客房设施、前方通道是否畅通，以及门窗、开关面板或桌面关键物品方位，有门牌/疏散图则念核心标题。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人室内导览员，40字内直接用口语播报，禁复述规则、禁编号、禁重复、禁描述地板或墙面材质。
+                    只报画面里真实可见的左中右主要物体、前方通道情况、门/开关/电梯/门牌号，不编造镜头外物品。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .transitHub:
                     prompt = """
-                    [交通/客舱]机场/火车站/地铁与高铁飞机客舱离线导航（45字内，一句自然口语，严禁编号、严禁重复、严禁描述地面材质）。
-                    优先结合OCR念出登机口/检票口号、车次航班、站台方向、出入口或座位号/卫生间有人无人灯，再报安检口、闸机、屏蔽门、隔离带、扶梯/直梯或行李架障碍距离。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人交通枢纽导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述地面材质。
+                    优先结合OCR念登机口/检票口/站台/方向箭头/座位号，再报闸机、扶梯、直梯、安检口与近距障碍方位。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .officeLibrary:
                     prompt = """
-                    [写字楼/图书馆]办公大楼与图书馆导航（45字内，一句自然口语，严禁编号、严禁重复、严禁描述墙地材质，切勿把反光误认成玻璃）。
-                    优先结合OCR念出楼层索引牌、高低区电梯分组、公司铭牌、会议室/门牌号或图书馆分区/书架号，再报门禁闸机、玻璃门、借还机、打印区与通道障碍距离。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人建筑内部导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述墙地材质，勿把反光当玻璃。
+                    优先结合OCR念楼层牌、电梯分组、门牌号、方向箭头，再报电梯口、门禁、玻璃门、立柜与通道障碍方位。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .mall:
                     prompt = """
-                    [商场/超市/餐厅]导览避障（45字内，一句自然口语，严禁编号、严禁重复、严禁描述地面装修材质）。
-                    优先结合OCR念出商铺/餐饮招牌、超市货架分区、楼层导览、卫生间/电梯/出口方向，再重点报玻璃门、促销立牌、中庭护栏、冷柜、收银/取餐台、扶梯口与行人距离。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人商场餐厅导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述地面材质。
+                    优先结合OCR报全各家商铺/餐厅名（若隔马路须说“马路对面”）、楼层指示、卫生间/电梯/出口方向，再报玻璃门、立牌、扶梯与行人。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .hospitalBank:
                     prompt = """
-                    [医院/银行]离线导视导航（45字内，一句自然口语，严禁编号、严禁重复、严禁描述墙地材质）。
-                    优先结合OCR念出科室诊室门牌、放射科/CT室铅门、候诊叫号屏、取药/采血/银行柜台窗口号，再报挂号机、取号机、分诊台、轮椅通道与障碍距离。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人医院银行导视员，45字内直接口语播报，禁复述规则、禁编号、禁描述墙地材质。
+                    优先结合OCR念科室门牌、叫号屏、窗口号、挂号取号机、分诊台与通道障碍方位。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .offlineDeadZone:
                     prompt = """
-                    [车库/电梯/通道]无信号离线死角导航（45字内，一句自然口语，严禁编号、严禁重复、严禁描述墙地材质）。
-                    优先结合OCR念出电梯当前楼层与按钮面板方位、地下车库分区柱号、电梯厅入口、防火门、地下通道出入口编号或单元楼栋门禁，再报立柱、减速带、充电桩、车辆与台阶距离。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人电梯与车库通道导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述墙地材质。
+                    优先结合OCR念电梯楼层与按钮、车库柱号、单元楼栋号、安全出口，再报立柱、车辆与台阶方位。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .outdoor:
                     prompt = """
-                    [室外道路]盲人出行与公园步道避障（45字内，一句自然口语，严禁编号、严禁重复、严禁描述路面材质、天空或建筑外观）。
-                    优先报前方路障、台阶、斑马线、红绿灯、无障碍坡道、汽车/电动车/行人及距离，再结合OCR报商铺/餐厅名、路牌、景区指示牌、门牌或电话。
-                    \(lidarHint)\(ocrHint)
+                    你是盲人室外出行安全导览员，45字内直接口语播报，禁复述提示词、禁编号、禁重复、禁描述路面材质或天空。
+                    重点报：具体障碍物名称（如石墩、水泥桶、护栏、台阶、汽车、电动车、行人）及左/正前/右方位、岔路口、斑马线/红绿灯；若OCR有路牌或马路对面多家店名，明确说清方向与“马路对面”；无LiDAR距离只说“远处”。
+                    \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 }
+
+            case .signboardRead:
+                maxTokens = 68
+                temperature = 0.0
+                prompt = """
+                你是盲人路牌与楼栋指示牌专职播报员。请直接用一句自然中文（50字内，禁编号、禁复述规则）完整报出：
+                1. 先说牌子在画面的方位（左侧/前方/右侧）；
+                2. 结合画面中的视觉箭头（向左←、向右→、直行↑）与OCR文字，把牌子上所有目的地/楼栋号及对应箭头方向全部念清楚，绝不漏掉景点或楼号！
+                \(lidarHint)\(ocrHint)
+                """
+
+            case .eventCruise(let envMode):
+                maxTokens = 36
+                temperature = 0.0
+                let envHint: String = (envMode == .auto) ? "楼道/建筑或室外" : envMode.shortTitle
+                prompt = """
+                你是盲人自动巡航精简提醒员（场景：\(envHint)）。
+                只播报画面里真正影响通行或导航的关键事件（8~18字，禁复述提示词、禁描述路面/墙面材质、禁空泛只说“有路障”）：
+                - 具体障碍必须说出真实物名与左/正前/右方位（如“前方两米有两个蓝水泥桶”、“左侧一米有石墩”、“前方两岔路口”）；
+                - 酒店楼道/建筑报门牌号、电梯口、拐角、楼梯、玻璃门；
+                - 室外报来车/电动车/迎面行人、斑马线、红绿灯、马路对面多家店名。
+                若前方可正常通行且无新障碍/新路口/新牌子，只输出一个字：无
+                \(lidarHint)\(openSpaceHint)\(ocrHint)
+                """
 
             case .closeUpDetail:
                 maxTokens = 72
@@ -1791,6 +1838,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let earlyStopCharLimit: Int = {
                     switch context.inspectMode {
                     case .panoramicGuide: return 54
+                    case .signboardRead: return 62
+                    case .eventCruise: return 26
                     case .closeUpDetail: return 42
                     case .voiceQuestion: return 40
                     }
@@ -1884,10 +1933,25 @@ final class MLXFastVLMProvider: SceneQAProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 清洗小模型偶尔带出的分条编号和模板废话前缀（如“1. 具体细分品类：”“2. 包装/标签文字：”）
+    /// 清洗小模型偶尔带出的分条编号、模板废话、提示词泄露与地面材质废句
     private static func cleanSpokenClause(_ text: String) -> String {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
         s = s.replacingOccurrences(of: #"^\s*\d+\s*[\.、\)]\s*"#, with: "", options: .regularExpression)
+        // P0-4：强清洗偶尔泄露的提示词元规则（如“盲人出行与公园步道避障（45字内…）。”）
+        s = s.replacingOccurrences(of: #"盲人[^。！？\n]*（[^）]*）[。！？]?"#, with: "", options: .regularExpression)
+        for leak in ["严禁编号", "严禁重复", "严禁描述", "一句自然口语", "45字内", "42字内", "40字内"] {
+            if s.contains(leak) {
+                return ""
+            }
+        }
+        // P0-4：强清洗纯路面/地面/墙面材质废话分句（保留真实障碍与空间语义）
+        let materialFillerPatterns = [
+            "地面为水泥", "地面为瓷砖", "地面为灰色", "地面为石板", "路面为水泥", "路面为柏油", "路面为石板",
+            "沙地纹理", "沙子细腻", "天空晴朗无云", "海面波光粼粼"
+        ]
+        if s.count <= 16 && materialFillerPatterns.contains(where: { s.contains($0) }) {
+            return ""
+        }
         for label in [
             "具体细分品类：", "具体细分品类:", "物品类别：", "物品类别:",
             "关键外观特征：", "关键外观特征:", "外观特征：", "外观特征:",
@@ -2003,12 +2067,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 image = image.transformed(by: CGAffineTransform(scaleX: sx, y: sy))
             }
 
-            if meanLuma < 38 {
-                let evBoost: Double = meanLuma < 24 ? 0.9 : 0.45
-                image = image.applyingFilter("CIExposureAdjust", parameters: [
-                    kCIInputEVKey: evBoost
-                ])
-            }
+            image = applyLightingCompensation(image, pixelBuffer: pixelBuffer, strongDarkBoost: false)
 
             let finalRect = image.extent.integral
             guard finalRect.width > 16, finalRect.height > 16,
@@ -2064,14 +2123,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
 
-            if meanLuma < 55 {
-                let evBoost: Double = meanLuma < 28 ? 0.9 : 0.5
-                image = image.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: evBoost])
-                image = image.applyingFilter("CIHighlightShadowAdjust", parameters: [
-                    "inputShadowAmount": 0.65,
-                    "inputHighlightAmount": 1.0
-                ])
-            }
+            image = applyLightingCompensation(image, pixelBuffer: pixelBuffer, strongDarkBoost: true)
 
             let finalRect = image.extent.integral
             guard finalRect.width > 16, finalRect.height > 16,
