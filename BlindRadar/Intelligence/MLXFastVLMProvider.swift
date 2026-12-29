@@ -1695,63 +1695,57 @@ final class MLXFastVLMProvider: SceneQAProvider {
             switch context.inspectMode {
             case .panoramicGuide(let env):
                 maxTokens = 76
-                // P2-7 修复：0.15 轻度采样防止复杂街景贪婪退化成空格罗列词语
+                // 0.15 轻度采样防止复杂街景贪婪退化成空格罗列词语
                 temperature = 0.15
                 switch env {
                 case .auto:
                     prompt = """
-                    你是盲人实时出行导航员。直接用1到2句通顺自然的简体中文短句回答（48字内），严禁输出任何方括号场景标签（如[室外道路]或[商场/超市/餐厅]）、严禁编号、严禁空格罗列词语、严禁描述路面材质、树影或天空。
-                    必须严格按“先近后远”顺序播报：
-                    1. 若看到斑马线或红绿灯，最先报斑马线/红绿灯方位；
-                    2. 紧接着报眼前3米内有无障碍（无障碍先说“前方畅通”；有遮挡先报行进方位、物体大小或是否横挡路面、距离与可从哪侧绕，不用死抠细分车型）；
-                    3. 再报台阶、坑洼、石墩、护栏或岔路口；
-                    4. 最后才报远处或马路对面的商铺：只念招牌上最醒目的核心主店名（忽略广告语、菜单和乱码），英文品牌一律翻译成中文念出（如瑞幸咖啡、本田）。
-                    超过5米无LiDAR实测数据一律说“远处”，绝不编造米数。
+                    盲人实时导览员。只描述当前画面里真实可见的内容，绝不编造或提及画面里不存在的物体、商铺或文字。
+                    必须严格按从画面最底部（离镜头最近处）向上、由近及远的顺序，用1到2句通顺简体中文短句回答（45字内）：
+                    看到斑马线或红绿灯最先报；紧接着从画面底部开始说眼前近处路况与障碍（畅通就说前方畅通，有遮挡报方位、大小、距离及哪侧可绕，不纠结细分车型）；再往上说中景物体或路口；只有画面里真有醒目招牌时才在最后简报店名（忽略广告语与乱码，英文译成中文）。
+                    超过5米无测距数据一律说远处。禁止编号、禁止分类标签、禁止重复、禁止说路面材质或阴影。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .homeHotel:
                     prompt = """
-                    你是盲人室内导览员，40字内用通顺口语先近后远播报，禁场景标签、禁编号、禁重复、禁描述地板或墙面材质。
-                    先说眼前有无障碍及左中右主要物体、门/开关/电梯/门牌号，不编造镜头外物品，英文标识译成中文。
+                    盲人室内导览员。只描述画面真实可见内容，绝不编造画面外物体。
+                    按从画面最底部（离镜头最近处）向上、由近及远的顺序，40字内用通顺中文短句直述：先报眼前近处是否畅通及底部物体，再往上报中景家具、门、开关或真实看到的门牌号，英文译成中文。禁止标签、编号与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .transitHub:
                     prompt = """
-                    你是盲人交通枢纽导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述地面材质。
-                    先报近距闸机/扶梯/直梯/障碍方位与大小，再结合OCR念登机口/检票口/站台/方向箭头/座位号，英文译成中文。
+                    盲人交通枢纽导览员。只描述画面真实可见内容，绝不编造。
+                    按从画面最底部向上、由近及远的顺序，45字内用通顺中文短句直述：先报近处障碍、闸机或扶梯方位大小，再往上结合OCR念真实看到的登机口、检票口、站台或方向指示，英文译成中文。禁止标签、编号与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .officeLibrary:
                     prompt = """
-                    你是盲人建筑内部导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述墙地材质，勿把反光当玻璃。
-                    先报近距门禁/玻璃门/立柱/通道障碍，再念楼层牌、电梯分组、门牌号与方向箭头，英文译成中文。
+                    盲人建筑内部导览员。只描述画面真实可见内容，勿把反光当玻璃，绝不编造。
+                    按从画面最底部向上、由近及远的顺序，45字内用通顺中文短句直述：先报近处通道障碍、门禁或立柱，再往上念真实看到的楼层牌、电梯或门牌号，英文译成中文。禁止标签、编号与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .mall:
                     prompt = """
-                    你是盲人商场餐厅导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述地面材质。
-                    先报近距玻璃门、立牌、扶梯与障碍方位，再只报各家商铺核心主店名（忽略广告语与价格，隔马路须说“马路对面”，英文译成中文）及电梯/出口方向。
+                    盲人商场餐厅导览员。只描述画面真实可见内容，绝不编造不存在的店名。
+                    按从画面最底部向上、由近及远的顺序，45字内用通顺中文短句直述：先报近处障碍、玻璃门或扶梯，再往上只报真实看到的醒目主店名（忽略广告语与价格，隔马路须说马路对面，英文译成中文）及电梯出口方向。禁止标签、编号与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .hospitalBank:
                     prompt = """
-                    你是盲人医院银行导视员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述墙地材质。
-                    先报近距通道障碍与分诊台/窗口方位，再结合OCR念科室门牌、叫号屏与窗口号。
+                    盲人医院银行导视员。只描述画面真实可见内容，绝不编造。
+                    按从画面最底部向上、由近及远的顺序，45字内用通顺中文短句直述：先报近处通道障碍与柜台方位，再往上结合OCR念真实看到的科室门牌、叫号屏或窗口号。禁止标签、编号与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .offlineDeadZone:
                     prompt = """
-                    你是盲人电梯与车库通道导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述墙地材质。
-                    先报近距立柱、车辆与台阶方位大小，再结合OCR念电梯楼层与高亮按钮、车库柱号、单元楼栋号与安全出口。
+                    盲人电梯与车库通道导览员。只描述画面真实可见内容，绝不编造。
+                    按从画面最底部向上、由近及远的顺序，45字内用通顺中文短句直述：先报近处台阶、车辆或立柱方位大小，再往上结合OCR念真实看到的电梯楼层按钮、车库柱号、单元号或安全出口。禁止标签、编号与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .outdoor:
                     prompt = """
-                    你是盲人室外出行安全导览员，45字内用通顺短句严格按“先近后远”播报，禁场景标签、禁编号、禁空格罗列、禁描述路面材质、树影或天空。
-                    1. 看到斑马线或红绿灯最先报；
-                    2. 紧接着报3米内有无障碍（无障碍先说“前方畅通”；有障碍报方位、大小/是否横挡路面、距离与绕行侧，不死抠车型细分）；
-                    3. 再报台阶、石墩、护栏、排水沟、坑洼或岔路；
-                    4. 最后报远处商铺核心主店名（忽略广告语与乱码，英文品牌一律译成中文，隔路须说“马路对面”）。无LiDAR距离只说“远处”。
+                    盲人室外安全导览员。只描述画面真实可见内容，绝不编造不存在的障碍或商铺。
+                    按从画面最底部（离镜头最近处）向上、由近及远的顺序，45字内用通顺中文短句直述：看到斑马线或红绿灯最先报；紧接着从画面底部说眼前近处路况与障碍（畅通就说前方畅通，有遮挡报方位、大小、距离和哪侧可绕，不纠结细分车型）；再往上说中景障碍或岔路；真有醒目招牌最后简报店名（忽略广告语与乱码，隔路说马路对面，英文译成中文）。无测距只说远处，禁止标签、编号、阴影与材质废话。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 }
@@ -1760,25 +1754,17 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 maxTokens = 64
                 temperature = 0.0
                 prompt = """
-                你是盲人路牌与楼栋指示牌专职播报员。请直接用一句自然中文（48字内，禁编号、禁复述规则、英文译成中文）准确报出：
-                1. 先说牌子在画面的方位（左侧/前方/右侧）；
-                2. 只念画面中真实可见的地点/楼号及对应的真实箭头方向（向左←/向右→/直行↑）。
-                严禁把没有箭头的普通店铺菜单编造出箭头或编造画面里不存在的酒店、景点名！
+                盲人路牌播报员。只读画面里真实出现的文字和真实箭头方向，用一句自然中文（45字内，英文译成中文）先说牌子在左中右方位，再念清文字与对应指向；画面没有箭头绝不猜方向，绝不编造画面里不存在的地点或名称。
                 \(lidarHint)\(ocrHint)
                 """
 
             case .eventCruise(let envMode):
                 maxTokens = 24
                 temperature = 0.0
-                let envHint: String = (envMode == .auto) ? "楼道或室外道路" : envMode.shortTitle
+                let envHint: String = (envMode == .auto) ? "室内通道或室外道路" : envMode.shortTitle
                 prompt = """
-                你是盲人极速巡航避障提醒员（场景：\(envHint)）。
-                严格按“先近后远”只用1句极简中文（6~16字，禁场景标签、禁报树影/阴影/路面材质/天空、英文译成中文）：
-                - 斑马线最优先：“前方斑马线”；
-                - 大型障碍/横停车辆必须报【方位+大小/横挡+距离+绕行侧】（如“正前2.5米大车横挡，左可绕”“右侧2米大障碍，靠左走”），不死抠车型；
-                - 近距台阶/坑洼/石墩/电梯门/玻璃门/岔路简短报方位；
-                - 路边大店仅报核心主店名，忽略广告语与乱码；
-                若眼前通道畅通且无新障碍/斑马线/路口/关键牌子，只输出一个字：无
+                盲人极速巡航提醒员（场景：\(envHint)）。只描述画面里真实可见且影响通行的内容，绝不编造未见物体。
+                按从画面底部向上、由近及远只说1句极简中文（6到16字，禁标签、禁阴影材质、英文译中文）：见斑马线先报；有挡路障碍报方位、大小、距离和哪侧可绕；有近处台阶、坑洼、石墩、门或岔路简报方位；真有醒目主店名再简报店名。若前方畅通且无新障碍或关键标识，只输出一个字：无
                 \(lidarHint)\(openSpaceHint)\(ocrHint)
                 """
 
@@ -1786,11 +1772,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 maxTokens = 72
                 temperature = 0.0
                 prompt = """
-                你是盲人近距离精细识物与读字助手。只根据眼前真实画面与OCR结果，用一句简洁自然中文（40字内）直接回答，说完立刻结束。
-                严禁分条编号（禁止1. 2. 3.），严禁编造画面里没有的东西，严禁输出“具体品类：”“无包装”“无标签”“无文字”等模板废话，严禁重复词语。
-                判断规则：
-                若画面主要是告示牌、疏散图、门牌、说明书、菜单、食品药品或日化包装，直接念出标题、品牌品名与核心要点（如净含量、逃生指示、号码），自动忽略乱码且只念一遍；
-                若画面主要是实物器具，直接说出它的具体细分品类、颜色品牌与一眼可辨的构造特征（如按键、屏幕、刀头、材质等），不要逐个念无关小字。
+                盲人近距离精细识物与读字助手。只根据眼前真实画面与OCR结果，用一句简洁自然中文（40字内，英文译中文）直接回答，说完立刻结束，禁止编号、禁止复述规则、禁止编造画面里没有的内容。
+                若主要是牌子、说明书、菜单或商品包装，直接念核心标题、品名与关键要点，自动忽略乱码且只念一遍；若主要是实物器具，直接说出具体细分品类、颜色特征与一眼可辨的构造，不要提没有文字或没有标签。
                 \(ocrHint)
                 问题：\(q)
                 """
@@ -1855,6 +1838,13 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 var acceptedOutput = ""
                 var clauseBuffer = ""
                 var spokenClauses: [String] = []
+                // 由底至顶 / 先近后远语音重排缓冲：若全景首句误以“远处/马路对面/上方”起头，先暂存，优先播报紧随其后的近处句子再补播远处！
+                var deferredFarClauses: [(tier: Int, text: String)] = []
+                var hasEmittedNearClause = false
+                let enforceNearToFarOrder: Bool = {
+                    if case .panoramicGuide = context.inspectMode { return true }
+                    return false
+                }()
                 var ttftMs: Int? = nil
                 var firstTokenTime: CFAbsoluteTime? = nil
                 var generatedChunks: Int = 0
@@ -1912,10 +1902,18 @@ final class MLXFastVLMProvider: SceneQAProvider {
                                 break
                             }
                             spokenClauses.append(norm)
-                            acceptedOutput += (acceptedOutput.isEmpty ? "" : (acceptedOutput.hasSuffix("]") ? "\n" : "")) + cleanedClause
-                            DispatchQueue.main.async { onSentenceReady?(cleanedClause) }
+                            let tier = Self.spatialDepthTier(of: cleanedClause)
+                            if enforceNearToFarOrder && !hasEmittedNearClause && tier >= 2 {
+                                // 首句若先报远处/马路对面/上方，先暂存，等画面底部/近处句子立刻抢先念出！
+                                deferredFarClauses.append((tier: tier, text: cleanedClause))
+                            } else {
+                                if tier <= 1 { hasEmittedNearClause = true }
+                                acceptedOutput += cleanedClause
+                                DispatchQueue.main.async { onSentenceReady?(cleanedClause) }
+                            }
                         }
-                        if acceptedOutput.count >= earlyStopCharLimit && chunk.rangeOfCharacter(from: sentenceEnders) != nil {
+                        let totalChars = acceptedOutput.count + deferredFarClauses.reduce(0) { $0 + $1.text.count }
+                        if totalChars >= earlyStopCharLimit && chunk.rangeOfCharacter(from: sentenceEnders) != nil {
                             break
                         }
                     }
@@ -1926,8 +1924,24 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 if !tailNorm.isEmpty,
                    !(isCloseUpMode && !spokenClauses.isEmpty && Self.isUselessNoTextFiller(tailNorm)),
                    !Self.isDuplicateClause(tailNorm, against: spokenClauses) {
-                    acceptedOutput += (acceptedOutput.isEmpty ? "" : (acceptedOutput.hasSuffix("]") ? "\n" : "")) + tail
-                    DispatchQueue.main.async { onSentenceReady?(tail) }
+                    let tailTier = Self.spatialDepthTier(of: tail)
+                    if enforceNearToFarOrder && !hasEmittedNearClause && tailTier >= 2 {
+                        deferredFarClauses.append((tier: tailTier, text: tail))
+                    } else {
+                        acceptedOutput += tail
+                        DispatchQueue.main.async { onSentenceReady?(tail) }
+                    }
+                }
+
+                // 补播被延后的中远景/远处句子（按由近及远层级稳定排序，确保先底部近处、后上方远处！）
+                if !deferredFarClauses.isEmpty {
+                    let orderedFar = deferredFarClauses.enumerated()
+                        .sorted { ($0.element.tier, $0.offset) < ($1.element.tier, $1.offset) }
+                        .map { $0.element.text }
+                    for farClause in orderedFar {
+                        acceptedOutput += farClause
+                        DispatchQueue.main.async { onSentenceReady?(farClause) }
+                    }
                 }
                 let endTime = CFAbsoluteTimeGetCurrent()
                 let totalMs = Int((endTime - startTime) * 1000.0)
@@ -1999,9 +2013,40 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 s = String(s.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
+        // 清理偶发叠词卡顿（如“前方前方”）与无意义“没有台阶和坑洼”补位句
+        s = s.replacingOccurrences(of: "前方前方", with: "前方")
+        s = s.replacingOccurrences(of: "有无障碍，通畅", with: "前方畅通")
+        s = s.replacingOccurrences(of: "有无障碍", with: "无障碍")
+        for emptyNoExist in ["台阶和坑洼没有", "无台阶或坑洼", "没有台阶或坑洼", "没有台阶和坑洼", "核心主店名是"] {
+            if s.contains(emptyNoExist) && s.count <= 16 {
+                return ""
+            }
+        }
         // P1-6：英文品牌/店名/车标/标识统一英译中兜底
         s = translateCommonEnglishBrandsToChinese(s)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 空间纵深分级（0 = 画面最底部/脚下/斑马线/3米内近障，1 = 中近景通道物体，2 = 马路对面/招牌商铺，3 = 远处/上方背景）
+    /// 用于流式后处理硬保“由画面底部向上、先近后远”的语音播报顺序！
+    private static func spatialDepthTier(of clause: String) -> Int {
+        // Tier 0：最高优先（斑马线/红绿灯/画面底部/脚下/眼前近障/畅通结论）
+        let tier0Keys = [
+            "斑马线", "红绿灯", "脚下", "底部", "最下方", "眼前", "近处", "紧邻",
+            "横挡", "挡路", "占道", "畅通", "无障碍", "台阶", "坑洼", "破损", "排水沟", "井盖"
+        ]
+        if tier0Keys.contains(where: { clause.contains($0) }) { return 0 }
+        if clause.range(of: #"[012]\.\d\s*米|[一两二12]米内?"#, options: .regularExpression) != nil {
+            return 0
+        }
+        // Tier 3：最远/画面顶部背景
+        let tier3Keys = ["远处", "远方", "背景", "高处", "上方", "顶部", "天空", "高楼", "远处可见"]
+        if tier3Keys.contains(where: { clause.contains($0) }) { return 3 }
+        // Tier 2：马路对面/商铺招牌/楼栋建筑
+        let tier2Keys = ["马路对面", "路对面", "对面", "商铺", "店铺", "招牌", "店名", "写着", "建筑"]
+        if tier2Keys.contains(where: { clause.contains($0) }) { return 2 }
+        // Tier 1：默认中近景左右/前方物体
+        return 1
     }
 
     /// 常见街头英文店名、车标、公共标识中译兜底表（解决 luckin coffee / Honda / KFC / Exit 等直出英文痛点）

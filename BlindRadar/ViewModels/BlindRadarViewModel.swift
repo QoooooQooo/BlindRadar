@@ -2381,7 +2381,7 @@ final class BlindRadarViewModel: ObservableObject {
 
         isAnsweringScene = true
         let ctx = SceneQAContext(
-            question: "巡航避障筛查：先近后远，有斑马线、挡路障碍（方位+大小+距离+绕行侧）、台阶坑洼或关键大店名才简报一句，无事只回“无”。\(cueHint)",
+            question: "从画面底部向上由近及远巡航筛查，有影响通行的近处障碍、斑马线、路口或关键招牌才简报一句，无事只回“无”。\(cueHint)",
             searchTarget: nil,
             currentFrame: packet.pixelBuffer,
             zoneDepth: zoneDepth,
