@@ -118,8 +118,10 @@ final class MLXFastVLMProvider: SceneQAProvider {
         #endif
     }
 
-    /// 优先返回已就绪的 L2 精判模型（Qwen3-VL-2B / Qwen2.5-VL-3B），用于材质区分/插口分析/复杂细节
+    /// 优先返回已就绪的 L2 精判模型（严格尊重用户选中的强模型，如 LFM3-VL-2B 或 Qwen3-VL-2B）
     var detailConfirmModel: SceneQAModelKind? {
+        if selectedModel.isStrong2BOrLarger && isLoaded(selectedModel) { return selectedModel }
+        if isLoaded(.mlxLFM3VL2B) { return .mlxLFM3VL2B }
         if isLoaded(.mlxQwen3VL2B) { return .mlxQwen3VL2B }
         if isLoaded(.mlxQwen25VL3B) { return .mlxQwen25VL3B }
         if isLoaded(selectedModel) { return selectedModel }
@@ -128,6 +130,19 @@ final class MLXFastVLMProvider: SceneQAProvider {
         #else
         return nil
         #endif
+    }
+
+    /// 返回磁盘/内存中可用的最佳 2B+ 强模型（优先尊重用户手动选择的 LFM3-VL-2B 或 Qwen3-VL-2B，方便实测 A/B 对比！）
+    func preferredStrongModelOnDisk(preferred: SceneQAModelKind) -> SceneQAModelKind? {
+        if preferred.isStrong2BOrLarger && (isLoaded(preferred) || hasPreloadedOnDisk(preferred)) {
+            return preferred
+        }
+        for candidate: SceneQAModelKind in [.mlxLFM3VL2B, .mlxQwen3VL2B, .mlxQwen25VL3B] {
+            if isLoaded(candidate) || hasPreloadedOnDisk(candidate) {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// 检查某模型是否已完整预载在本地磁盘上（无需联网即可秒级加载进内存）
@@ -210,7 +225,7 @@ final class MLXFastVLMProvider: SceneQAProvider {
 
     /// 是否已同时常驻 L1（0.8B）+ L2（2B）双模型级联
     var isDualCascadeActive: Bool {
-        isLoaded(.mlxQwen35_08B) && isLoaded(.mlxQwen3VL2B)
+        isLoaded(.mlxQwen35_08B) && (isLoaded(.mlxLFM3VL2B) || isLoaded(.mlxQwen3VL2B))
     }
 
     func state(for kind: SceneQAModelKind) -> VLMDownloadState {
@@ -290,9 +305,15 @@ final class MLXFastVLMProvider: SceneQAProvider {
             MLX.Memory.clearCache()
             refreshDiskCacheStates()
         } else {
-            // 最多只留 1 个最轻搭档（0.8B 或 2B），清理其他模型
-            for existing in Array(loadedContainers.keys) where existing != .mlxQwen35_08B && existing != .mlxQwen3VL2B {
-                loadedContainers.removeValue(forKey: existing)
+            // 最多只留 1 个最轻搭档（加载 2B 时只保留 0.8B，绝不把两个 2B 同时塞进内存！）
+            for existing in Array(loadedContainers.keys) where existing != kind {
+                if kind == .mlxQwen35_08B {
+                    if existing != .mlxLFM3VL2B && existing != .mlxQwen3VL2B {
+                        loadedContainers.removeValue(forKey: existing)
+                    }
+                } else if existing != .mlxQwen35_08B {
+                    loadedContainers.removeValue(forKey: existing)
+                }
             }
             MLX.Memory.clearCache()
         }

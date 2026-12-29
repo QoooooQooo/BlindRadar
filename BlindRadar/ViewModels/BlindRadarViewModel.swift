@@ -328,15 +328,27 @@ final class BlindRadarViewModel: ObservableObject {
             volumeController.start()
         }
 
-        // 最优端侧黄金搭档：OWL-v2(171MB ANE) 专职 4.5 FPS 室内+室外找物，Qwen3-VL-2B(1.66GB MLX) 常驻专职「全景导览」与「精细识物/读字」，
-        // 两者共存后 3GB 免费账号仍剩 >1.1GB 安全余量，彻底免去切模型等待！若磁盘无 2B 则自动回退 0.8B。
-        if useStrong2BForInspection && useOWLv2FastDetector,
+        // 最优端侧黄金搭档：OWL-v2(171MB ANE) 专职 4.5 FPS 找物，2B 强模型（LFM3-VL-2B / Qwen3-VL-2B）常驻专职全景导览、招牌箭头读图与精细识物。
+        // 优先恢复用户上次手动选择的强模型，方便 LFM3-VL-2B 与 Qwen3-VL-2B 一键 A/B 对比；磁盘无 2B 则回退 0.8B。
+        let savedStrongRaw = UserDefaults.standard.string(forKey: "BlindRadar.preferredStrongModel")
+        let savedStrong = savedStrongRaw.flatMap { SceneQAModelKind(rawValue: $0) }
+        if let savedStrong, case .cachedOnDisk = vlmState(for: savedStrong) {
+            selectedQAModel = savedStrong
+            downloadAndLoadVLM(savedStrong)
+        } else if useStrong2BForInspection && useOWLv2FastDetector,
+           case .cachedOnDisk = vlmState(for: .mlxLFM3VL2B) {
+            selectedQAModel = .mlxLFM3VL2B
+            downloadAndLoadVLM(.mlxLFM3VL2B)
+        } else if useStrong2BForInspection && useOWLv2FastDetector,
            case .cachedOnDisk = vlmState(for: .mlxQwen3VL2B) {
             selectedQAModel = .mlxQwen3VL2B
             downloadAndLoadVLM(.mlxQwen3VL2B)
         } else if case .cachedOnDisk = vlmState(for: .mlxQwen35_08B) {
             selectedQAModel = .mlxQwen35_08B
             downloadAndLoadVLM(.mlxQwen35_08B)
+        } else if case .cachedOnDisk = vlmState(for: .mlxLFM3VL2B) {
+            selectedQAModel = .mlxLFM3VL2B
+            downloadAndLoadVLM(.mlxLFM3VL2B)
         } else if case .cachedOnDisk = vlmState(for: .mlxQwen3VL2B) {
             selectedQAModel = .mlxQwen3VL2B
             downloadAndLoadVLM(.mlxQwen3VL2B)
@@ -488,6 +500,9 @@ final class BlindRadarViewModel: ObservableObject {
     func selectOrLoadVLM(_ kind: SceneQAModelKind) {
         selectedQAModel = kind
         mlxQA.selectedModel = kind
+        if kind.isStrong2BOrLarger {
+            UserDefaults.standard.set(kind.rawValue, forKey: "BlindRadar.preferredStrongModel")
+        }
         let st = vlmState(for: kind)
         switch st {
         case .ready:
@@ -503,7 +518,12 @@ final class BlindRadarViewModel: ObservableObject {
     }
 
     func downloadAndLoadVLM(_ kind: SceneQAModelKind, keepPeer: Bool = false, makePrimary: Bool = true) {
-        if makePrimary { selectedQAModel = kind }
+        if makePrimary {
+            selectedQAModel = kind
+            if kind.isStrong2BOrLarger {
+                UserDefaults.standard.set(kind.rawValue, forKey: "BlindRadar.preferredStrongModel")
+            }
+        }
         mlxQA.useChinaMirror = useChinaMirror
         mlxQA.downloadAndLoad(kind, keepPeerForCascade: keepPeer, makePrimary: makePrimary)
     }
@@ -2235,8 +2255,9 @@ final class BlindRadarViewModel: ObservableObject {
                         scanTier: .fine,
                         inspectMode: .signboardRead
                     )
-                    let rawAns = (useStrong2BForInspection && mlxQA.hasPreloadedOnDisk(.mlxQwen3VL2B))
-                        ? await mlxQA.answerWithModel(.mlxQwen3VL2B, context: ctx)
+                    let strongKind = useStrong2BForInspection ? mlxQA.preferredStrongModelOnDisk(preferred: selectedQAModel) : nil
+                    let rawAns = (strongKind != nil)
+                        ? await mlxQA.answerWithModel(strongKind!, context: ctx)
                         : await mlxQA.answer(context: ctx)
                     isAnsweringScene = false
                     guard isOutdoorCruiseEnabled, !isListening else { return }
@@ -2304,8 +2325,8 @@ final class BlindRadarViewModel: ObservableObject {
             inspectMode: .eventCruise(environment: preferredSceneEnvironment)
         )
         let rawAns: String
-        if useStrong2BForInspection && mlxQA.hasPreloadedOnDisk(.mlxQwen3VL2B) {
-            rawAns = await mlxQA.answerWithModel(.mlxQwen3VL2B, context: ctx)
+        if useStrong2BForInspection, let strongKind = mlxQA.preferredStrongModelOnDisk(preferred: selectedQAModel) {
+            rawAns = await mlxQA.answerWithModel(strongKind, context: ctx)
         } else {
             rawAns = await mlxQA.answer(context: ctx)
         }
@@ -3268,8 +3289,8 @@ final class BlindRadarViewModel: ObservableObject {
     private func ensureAnyVLMReadyOrPrompt() -> Bool {
         if hasAnyModelReady { return true }
         let order: [SceneQAModelKind] = (useStrong2BForInspection && useOWLv2FastDetector)
-            ? [.mlxQwen3VL2B, .mlxQwen35_08B, .mlxFastVLM05B, .mlxQwen25VL3B]
-            : [.mlxQwen35_08B, .mlxQwen3VL2B, .mlxFastVLM05B, .mlxQwen25VL3B]
+            ? [.mlxLFM3VL2B, .mlxQwen3VL2B, .mlxQwen35_08B, .mlxFastVLM05B, .mlxQwen25VL3B]
+            : [.mlxQwen35_08B, .mlxLFM3VL2B, .mlxQwen3VL2B, .mlxFastVLM05B, .mlxQwen25VL3B]
         if let anyCached = order.first(where: {
             if case .cachedOnDisk = vlmState(for: $0) { return true }
             return false
@@ -3299,14 +3320,15 @@ final class BlindRadarViewModel: ObservableObject {
         defer { isAnsweringScene = false }
 
         var chosenStrongKind: SceneQAModelKind? = nil
-        if forceStrongModel && !isBackgroundLoop && mlxQA.hasPreloadedOnDisk(.mlxQwen3VL2B) {
-            if !mlxQA.isLoaded(.mlxQwen3VL2B) {
-                assistantMessage = "💎 正在切换 Qwen3-VL-2B 强模型精判..."
+        if forceStrongModel && !isBackgroundLoop,
+           let targetStrong = mlxQA.preferredStrongModelOnDisk(preferred: selectedQAModel) {
+            if !mlxQA.isLoaded(targetStrong) {
+                assistantMessage = "💎 正在切换 \(targetStrong.shortTitle) 强模型精判..."
             }
-            if await mlxQA.ensureModelLoaded(.mlxQwen3VL2B) {
-                chosenStrongKind = .mlxQwen3VL2B
-                selectedQAModel = .mlxQwen3VL2B
-                mlxQA.selectedModel = .mlxQwen3VL2B
+            if await mlxQA.ensureModelLoaded(targetStrong) {
+                chosenStrongKind = targetStrong
+                selectedQAModel = targetStrong
+                mlxQA.selectedModel = targetStrong
             }
         }
 

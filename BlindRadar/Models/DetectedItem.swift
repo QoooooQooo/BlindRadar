@@ -3,6 +3,7 @@ import CoreGraphics
 
 /// 本地视觉大模型选项（全部通过 Apple MLX 在 iPhone 17 Pro 离线运行）
 enum SceneQAModelKind: String, CaseIterable, Identifiable {
+    case mlxLFM3VL2B = "LiquidAI/LFM3-VL-2B-MLX-4bit"
     case mlxQwen3VL2B = "mlx-community/Qwen3-VL-2B-Instruct-4bit"
     case mlxQwen35_08B = "mlx-community/Qwen3.5-0.8B-4bit"
     case mlxFastVLM05B = "mlx-community/FastVLM-0.5B-bf16"
@@ -12,6 +13,7 @@ enum SceneQAModelKind: String, CaseIterable, Identifiable {
 
     var shortTitle: String {
         switch self {
+        case .mlxLFM3VL2B: return "LFM3-VL·2B"
         case .mlxQwen35_08B: return "Qwen3.5·0.8B"
         case .mlxQwen3VL2B: return "Qwen3-VL·2B"
         case .mlxFastVLM05B: return "FastVLM·0.5B"
@@ -21,6 +23,7 @@ enum SceneQAModelKind: String, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
+        case .mlxLFM3VL2B: return "Liquid LFM3-VL-2B 强招牌/箭头眼 (4-bit)"
         case .mlxQwen35_08B: return "Qwen3.5-0.8B 极速快筛眼 (4-bit)"
         case .mlxQwen3VL2B: return "Qwen3-VL-2B 材质精判眼 (4-bit)"
         case .mlxFastVLM05B: return "Apple FastVLM-0.5B（极速首字）"
@@ -30,6 +33,7 @@ enum SceneQAModelKind: String, CaseIterable, Identifiable {
 
     var sizeHint: String {
         switch self {
+        case .mlxLFM3VL2B: return "约 1.50 GB · 混合架构超省显存，招牌/箭头/路标极强"
         case .mlxQwen35_08B: return "约 620 MB · L1 极速快筛，快 2~3 倍、最省内存"
         case .mlxQwen3VL2B: return "约 1.7 GB · L2 精判材质/插口/细节"
         case .mlxFastVLM05B: return "约 1.1 GB · 苹果自研极速视觉编码器"
@@ -37,9 +41,15 @@ enum SceneQAModelKind: String, CaseIterable, Identifiable {
         }
     }
 
-    /// mlx-swift-lm 2.31.3 中使用 Qwen3VLProcessor 的模型均需补做 sRGB Gamma 校正
+    /// mlx-swift-lm 中使用 Qwen3VLProcessor 的模型需补做 sRGB Gamma 校正；
+    /// LFM3VLProcessor 内置 inSRGBToneCurveSpace，无需重复校正。
     var needsQwen3SRGBWorkaround: Bool {
         self == .mlxQwen3VL2B || self == .mlxQwen35_08B
+    }
+
+    /// 2B+ 强视觉精判模型（用于全景导览、指示牌读箭头、精细识物与目标验真）
+    var isStrong2BOrLarger: Bool {
+        self == .mlxLFM3VL2B || self == .mlxQwen3VL2B || self == .mlxQwen25VL3B
     }
 }
 
