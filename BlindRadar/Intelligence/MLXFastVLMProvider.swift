@@ -1656,7 +1656,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
         case .panoramicGuide:
             resizeSide = availableMemoryMB >= 650 ? max(context.scanTier.imageLongSide, 768) : 576
         case .eventCruise:
-            resizeSide = availableMemoryMB >= 700 ? 768 : 576
+            // P0-3 提速：巡航用 480px（LFM3 仅 ~160 视觉 token，首字压到 ~0.5s），彻底杜绝“走过才播报”！
+            resizeSide = 480
         case .signboardRead:
             resizeSide = availableMemoryMB >= 750 ? 960 : 768
         case .voiceQuestion:
@@ -1693,86 +1694,91 @@ final class MLXFastVLMProvider: SceneQAProvider {
         } else {
             switch context.inspectMode {
             case .panoramicGuide(let env):
-                maxTokens = 72
-                temperature = 0.0
+                maxTokens = 76
+                // P2-7 修复：0.15 轻度采样防止复杂街景贪婪退化成空格罗列词语
+                temperature = 0.15
                 switch env {
                 case .auto:
                     prompt = """
-                    你是离线盲人导航员。直接用中文口语回答，严禁复述提示词、严禁编号、严禁重复、严禁描述地面/路面/墙面材质、严禁凭空串联画面外物体。
-                    第1行只写一个标签：[居家/酒店] 或 [交通/客舱] 或 [写字楼/图书馆] 或 [商场/超市/餐厅] 或 [医院/银行] 或 [车库/电梯/通道] 或 [室外道路]。
-                    第2行45字内直接报关键事实：
-                    - 障碍物必须说具体名称（如石墩、水泥桶、护栏、电动车、推车）和左/正前/右方位，严禁笼统只说“有路障”；
-                    - 遇到岔路/拐角必报“前方岔路”或“可左右转”；
-                    - 商铺/饭店若隔着马路，必须明确说“马路对面”并尽量念全OCR里的各家店名；
-                    - 路牌/楼栋牌要连同牌子自身左右位置和箭头指向一并念清；
-                    - 超过5米无LiDAR测距一律说“远处”，绝不编造米数；看不清别瞎猜玻璃窗或车辆。
+                    你是盲人实时出行导航员。直接用1到2句通顺自然的简体中文短句回答（48字内），严禁输出任何方括号场景标签（如[室外道路]或[商场/超市/餐厅]）、严禁编号、严禁空格罗列词语、严禁描述路面材质、树影或天空。
+                    必须严格按“先近后远”顺序播报：
+                    1. 若看到斑马线或红绿灯，最先报斑马线/红绿灯方位；
+                    2. 紧接着报眼前3米内有无障碍（无障碍先说“前方畅通”；有遮挡先报行进方位、物体大小或是否横挡路面、距离与可从哪侧绕，不用死抠细分车型）；
+                    3. 再报台阶、坑洼、石墩、护栏或岔路口；
+                    4. 最后才报远处或马路对面的商铺：只念招牌上最醒目的核心主店名（忽略广告语、菜单和乱码），英文品牌一律翻译成中文念出（如瑞幸咖啡、本田）。
+                    超过5米无LiDAR实测数据一律说“远处”，绝不编造米数。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .homeHotel:
                     prompt = """
-                    你是盲人室内导览员，40字内直接用口语播报，禁复述规则、禁编号、禁重复、禁描述地板或墙面材质。
-                    只报画面里真实可见的左中右主要物体、前方通道情况、门/开关/电梯/门牌号，不编造镜头外物品。
+                    你是盲人室内导览员，40字内用通顺口语先近后远播报，禁场景标签、禁编号、禁重复、禁描述地板或墙面材质。
+                    先说眼前有无障碍及左中右主要物体、门/开关/电梯/门牌号，不编造镜头外物品，英文标识译成中文。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .transitHub:
                     prompt = """
-                    你是盲人交通枢纽导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述地面材质。
-                    优先结合OCR念登机口/检票口/站台/方向箭头/座位号，再报闸机、扶梯、直梯、安检口与近距障碍方位。
+                    你是盲人交通枢纽导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述地面材质。
+                    先报近距闸机/扶梯/直梯/障碍方位与大小，再结合OCR念登机口/检票口/站台/方向箭头/座位号，英文译成中文。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .officeLibrary:
                     prompt = """
-                    你是盲人建筑内部导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述墙地材质，勿把反光当玻璃。
-                    优先结合OCR念楼层牌、电梯分组、门牌号、方向箭头，再报电梯口、门禁、玻璃门、立柜与通道障碍方位。
+                    你是盲人建筑内部导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述墙地材质，勿把反光当玻璃。
+                    先报近距门禁/玻璃门/立柱/通道障碍，再念楼层牌、电梯分组、门牌号与方向箭头，英文译成中文。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .mall:
                     prompt = """
-                    你是盲人商场餐厅导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述地面材质。
-                    优先结合OCR报全各家商铺/餐厅名（若隔马路须说“马路对面”）、楼层指示、卫生间/电梯/出口方向，再报玻璃门、立牌、扶梯与行人。
+                    你是盲人商场餐厅导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述地面材质。
+                    先报近距玻璃门、立牌、扶梯与障碍方位，再只报各家商铺核心主店名（忽略广告语与价格，隔马路须说“马路对面”，英文译成中文）及电梯/出口方向。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .hospitalBank:
                     prompt = """
-                    你是盲人医院银行导视员，45字内直接口语播报，禁复述规则、禁编号、禁描述墙地材质。
-                    优先结合OCR念科室门牌、叫号屏、窗口号、挂号取号机、分诊台与通道障碍方位。
+                    你是盲人医院银行导视员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述墙地材质。
+                    先报近距通道障碍与分诊台/窗口方位，再结合OCR念科室门牌、叫号屏与窗口号。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .offlineDeadZone:
                     prompt = """
-                    你是盲人电梯与车库通道导览员，45字内直接口语播报，禁复述规则、禁编号、禁描述墙地材质。
-                    优先结合OCR念电梯楼层与按钮、车库柱号、单元楼栋号、安全出口，再报立柱、车辆与台阶方位。
+                    你是盲人电梯与车库通道导览员，45字内用通顺口语先近后远播报，禁场景标签、禁编号、禁描述墙地材质。
+                    先报近距立柱、车辆与台阶方位大小，再结合OCR念电梯楼层与高亮按钮、车库柱号、单元楼栋号与安全出口。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 case .outdoor:
                     prompt = """
-                    你是盲人室外出行安全导览员，45字内直接口语播报，禁复述提示词、禁编号、禁重复、禁描述路面材质或天空。
-                    重点报：具体障碍物名称（如石墩、水泥桶、护栏、台阶、汽车、电动车、行人）及左/正前/右方位、岔路口、斑马线/红绿灯；若OCR有路牌或马路对面多家店名，明确说清方向与“马路对面”；无LiDAR距离只说“远处”。
+                    你是盲人室外出行安全导览员，45字内用通顺短句严格按“先近后远”播报，禁场景标签、禁编号、禁空格罗列、禁描述路面材质、树影或天空。
+                    1. 看到斑马线或红绿灯最先报；
+                    2. 紧接着报3米内有无障碍（无障碍先说“前方畅通”；有障碍报方位、大小/是否横挡路面、距离与绕行侧，不死抠车型细分）；
+                    3. 再报台阶、石墩、护栏、排水沟、坑洼或岔路；
+                    4. 最后报远处商铺核心主店名（忽略广告语与乱码，英文品牌一律译成中文，隔路须说“马路对面”）。无LiDAR距离只说“远处”。
                     \(lidarHint)\(openSpaceHint)\(ocrHint)
                     """
                 }
 
             case .signboardRead:
-                maxTokens = 68
+                maxTokens = 64
                 temperature = 0.0
                 prompt = """
-                你是盲人路牌与楼栋指示牌专职播报员。请直接用一句自然中文（50字内，禁编号、禁复述规则）完整报出：
+                你是盲人路牌与楼栋指示牌专职播报员。请直接用一句自然中文（48字内，禁编号、禁复述规则、英文译成中文）准确报出：
                 1. 先说牌子在画面的方位（左侧/前方/右侧）；
-                2. 结合画面中的视觉箭头（向左←、向右→、直行↑）与OCR文字，把牌子上所有目的地/楼栋号及对应箭头方向全部念清楚，绝不漏掉景点或楼号！
+                2. 只念画面中真实可见的地点/楼号及对应的真实箭头方向（向左←/向右→/直行↑）。
+                严禁把没有箭头的普通店铺菜单编造出箭头或编造画面里不存在的酒店、景点名！
                 \(lidarHint)\(ocrHint)
                 """
 
             case .eventCruise(let envMode):
-                maxTokens = 36
+                maxTokens = 24
                 temperature = 0.0
-                let envHint: String = (envMode == .auto) ? "楼道/建筑或室外" : envMode.shortTitle
+                let envHint: String = (envMode == .auto) ? "楼道或室外道路" : envMode.shortTitle
                 prompt = """
-                你是盲人自动巡航精简提醒员（场景：\(envHint)）。
-                只播报画面里真正影响通行或导航的关键事件（8~18字，禁复述提示词、禁描述路面/墙面材质、禁空泛只说“有路障”）：
-                - 具体障碍必须说出真实物名与左/正前/右方位（如“前方两米有两个蓝水泥桶”、“左侧一米有石墩”、“前方两岔路口”）；
-                - 酒店楼道/建筑报门牌号、电梯口、拐角、楼梯、玻璃门；
-                - 室外报来车/电动车/迎面行人、斑马线、红绿灯、马路对面多家店名。
-                若前方可正常通行且无新障碍/新路口/新牌子，只输出一个字：无
+                你是盲人极速巡航避障提醒员（场景：\(envHint)）。
+                严格按“先近后远”只用1句极简中文（6~16字，禁场景标签、禁报树影/阴影/路面材质/天空、英文译成中文）：
+                - 斑马线最优先：“前方斑马线”；
+                - 大型障碍/横停车辆必须报【方位+大小/横挡+距离+绕行侧】（如“正前2.5米大车横挡，左可绕”“右侧2米大障碍，靠左走”），不死抠车型；
+                - 近距台阶/坑洼/石墩/电梯门/玻璃门/岔路简短报方位；
+                - 路边大店仅报核心主店名，忽略广告语与乱码；
+                若眼前通道畅通且无新障碍/斑马线/路口/关键牌子，只输出一个字：无
                 \(lidarHint)\(openSpaceHint)\(ocrHint)
                 """
 
@@ -1859,8 +1865,8 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 let earlyStopCharLimit: Int = {
                     switch context.inspectMode {
                     case .panoramicGuide: return 54
-                    case .signboardRead: return 62
-                    case .eventCruise: return 26
+                    case .signboardRead: return 58
+                    case .eventCruise: return 22
                     case .closeUpDetail: return 42
                     case .voiceQuestion: return 40
                     }
@@ -1954,21 +1960,31 @@ final class MLXFastVLMProvider: SceneQAProvider {
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 清洗小模型偶尔带出的分条编号、模板废话、提示词泄露与地面材质废句
+    /// 清洗小模型偶尔带出的场景分类标签、分条编号、模板废话、树影误报，并把常见英文品牌/标识翻译为中文
     private static func cleanSpokenClause(_ text: String) -> String {
         var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // P0-1：彻底剥离模型偶发输出的场景分类标签（如 [室外道路]、[商场/超市/餐厅]、[交通/客舱]），绝不送进语音！
+        s = s.replacingOccurrences(of: #"\[[^\]]{1,18}\]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
         s = s.replacingOccurrences(of: #"^\s*\d+\s*[\.、\)]\s*"#, with: "", options: .regularExpression)
         // P0-4：强清洗偶尔泄露的提示词元规则（如“盲人出行与公园步道避障（45字内…）。”）
         s = s.replacingOccurrences(of: #"盲人[^。！？\n]*（[^）]*）[。！？]?"#, with: "", options: .regularExpression)
-        for leak in ["严禁编号", "严禁重复", "严禁描述", "一句自然口语", "45字内", "42字内", "40字内"] {
+        for leak in ["严禁编号", "严禁重复", "严禁描述", "一句自然口语", "45字内", "42字内", "40字内", "48字内", "先近后远"] {
             if s.contains(leak) {
                 return ""
             }
         }
-        // P0-4：强清洗纯路面/地面/墙面材质废话分句（保留真实障碍与空间语义）
+        // P2-7：拦截复杂街景偶发的“电动车 电动车 卡车 行人 路牌 蓝色 红色…”空格标签堆砌
+        let spaceTokens = s.split(separator: " ")
+        if spaceTokens.count >= 6 && !s.contains("，") && !s.contains("。") {
+            return ""
+        }
+        // P0-4 & P2-7：强清洗纯路面/地面/墙面材质废话与“树影遮挡”无效短句
         let materialFillerPatterns = [
             "地面为水泥", "地面为瓷砖", "地面为灰色", "地面为石板", "路面为水泥", "路面为柏油", "路面为石板",
-            "沙地纹理", "沙子细腻", "天空晴朗无云", "海面波光粼粼"
+            "沙地纹理", "沙子细腻", "天空晴朗无云", "海面波光粼粼",
+            "树影遮挡", "树荫遮挡", "有树影", "光影斑驳"
         ]
         if s.count <= 16 && materialFillerPatterns.contains(where: { s.contains($0) }) {
             return ""
@@ -1983,7 +1999,68 @@ final class MLXFastVLMProvider: SceneQAProvider {
                 s = String(s.dropFirst(label.count)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
-        return s
+        // P1-6：英文品牌/店名/车标/标识统一英译中兜底
+        s = translateCommonEnglishBrandsToChinese(s)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 常见街头英文店名、车标、公共标识中译兜底表（解决 luckin coffee / Honda / KFC / Exit 等直出英文痛点）
+    private static func translateCommonEnglishBrandsToChinese(_ input: String) -> String {
+        guard input.range(of: #"[A-Za-z]{2,}"#, options: .regularExpression) != nil else {
+            return input
+        }
+        var out = input
+        let replacements: [(pattern: String, zh: String)] = [
+            (#"(?i)\bluck(?:in|y)\s*coffee\b"#, "瑞幸咖啡"),
+            (#"(?i)\bluckin\b"#, "瑞幸"),
+            (#"(?i)\bstarbucks\b"#, "星巴克"),
+            (#"(?i)\bcotti\s*coffee\b"#, "库迪咖啡"),
+            (#"(?i)\bmanner\s*coffee\b"#, "曼纳咖啡"),
+            (#"(?i)\bmcdonald'?s\b"#, "麦当劳"),
+            (#"(?i)\bkfc\b"#, "肯德基"),
+            (#"(?i)\bpizza\s*hut\b"#, "必胜客"),
+            (#"(?i)\bburger\s*king\b"#, "汉堡王"),
+            (#"(?i)\bsubway\b"#, "赛百味"),
+            (#"(?i)\b7[\s-]?eleven\b"#, "七十一便利店"),
+            (#"(?i)\bfamily\s*mart\b"#, "全家便利店"),
+            (#"(?i)\blawson\b"#, "罗森便利店"),
+            (#"(?i)\bwalmart\b"#, "沃尔玛"),
+            (#"(?i)\buniqlo\b"#, "优衣库"),
+            (#"(?i)\bhonda\b"#, "本田"),
+            (#"(?i)\btoyota\b"#, "丰田"),
+            (#"(?i)\bnissan\b"#, "日产"),
+            (#"(?i)\bbyd\b"#, "比亚迪"),
+            (#"(?i)\btesla\b"#, "特斯拉"),
+            (#"(?i)\bmercedes[\s-]?benz\b"#, "奔驰"),
+            (#"(?i)\bbenz\b"#, "奔驰"),
+            (#"(?i)\bbmw\b"#, "宝马"),
+            (#"(?i)\baudi\b"#, "奥迪"),
+            (#"(?i)\bvolkswagen\b"#, "大众"),
+            (#"(?i)\bhyundai\b"#, "现代"),
+            (#"(?i)\bbuick\b"#, "别克"),
+            (#"(?i)\bford\b"#, "福特"),
+            (#"(?i)\bhotel\s*lobby\b"#, "酒店大堂"),
+            (#"(?i)\blobby\b"#, "大堂"),
+            (#"(?i)\breception\b"#, "前台"),
+            (#"(?i)\belevator\b"#, "电梯"),
+            (#"(?i)\bexit\b"#, "出口"),
+            (#"(?i)\bentrance\b"#, "入口"),
+            (#"(?i)\brestroom\b"#, "卫生间"),
+            (#"(?i)\btoilet\b"#, "卫生间"),
+            (#"(?i)\bwc\b"#, "卫生间"),
+            (#"(?i)\bparking\b"#, "停车场"),
+            (#"(?i)\bcoffee\b"#, "咖啡店"),
+            (#"(?i)\bsupermarket\b"#, "超市"),
+            (#"(?i)\bpharmacy\b"#, "药店"),
+            (#"(?i)\bhotel\b"#, "酒店"),
+            (#"(?i)\bbank\b"#, "银行"),
+            (#"(?i)\bhospital\b"#, "医院"),
+            (#"(?i)\bsuv\b"#, "越野车")
+        ]
+        for (pat, zh) in replacements {
+            out = out.replacingOccurrences(of: pat, with: zh, options: .regularExpression)
+        }
+        return out
     }
 
     /// 识别“无包装或标签 / 标签文字无 / 无明显文字”等无意义补位废话，避免在识别完遥控器/打火机后啰嗦复读

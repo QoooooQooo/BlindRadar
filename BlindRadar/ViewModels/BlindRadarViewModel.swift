@@ -2207,6 +2207,73 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }
 
+        // 2b. P0-2 大面积占道/横挡障碍物 0.25s 毫秒级抢先预警（不等 VLM 慢推理！直接报行进方位 + 大小 + 距离 + 哪侧空可绕！）
+        if let blocker = hazardHits.first(where: { $0.isLargeBlocker && $0.score >= 0.34 }) {
+            let dir = blocker.normalizedRect.midX < 0.36 ? "左前方" : (blocker.normalizedRect.midX > 0.64 ? "右前方" : "正前方")
+            let sizeTag = blocker.normalizedRect.width >= 0.48 ? "大型障碍横挡路面" : "较大障碍占道"
+            let dM = fallbackZoneDistance(for: blocker.normalizedRect.midX)
+            let distStr = (dM != nil && dM! <= 4.5) ? String(format: "%.1f米", dM!) : ""
+            let lD = zoneDepth.leftMeters ?? 5.0
+            let rD = zoneDepth.rightMeters ?? 5.0
+            let bypassHint: String = {
+                if blocker.normalizedRect.midX < 0.40 { return "，靠右绕行" }
+                if blocker.normalizedRect.midX > 0.60 { return "，靠左绕行" }
+                if lD - rD >= 0.5 { return "，左侧较空可绕" }
+                if rD - lD >= 0.5 { return "，右侧较空可绕" }
+                return "，注意绕行"
+            }()
+            let key = "blocker_\(dir)_\(blocker.label)"
+            if shouldAnnounceCruiseEvent(key: key, now: now, cooldown: 5.5) {
+                let warn = "\(dir)\(distStr)有\(sizeTag)\(bypassHint)"
+                assistantMessage = "🚧 \(warn)（\(blocker.label)）"
+                lastSpokenAnnouncementForFeedback = warn
+                speechEngine.speak(warn, interrupt: true)
+                let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(
+                    pixelBuffer: packet.pixelBuffer,
+                    boxes: [.init(normalizedRect: blocker.normalizedRect, label: "\(blocker.label) w=\(Int(blocker.normalizedRect.width * 100))%", accepted: false)],
+                    tag: "cruise_blocker"
+                )
+                ScanDebugLogger.shared.logEvent(type: "cruise_blocker_alert", details: [
+                    "label": blocker.label, "width": Double(blocker.normalizedRect.width), "dir": dir, "distM": dM.map { Double($0) } ?? -1, "spoken": warn, "imageFile": img
+                ])
+                return
+            }
+        } else if let cDist = zoneDepth.centerMeters, cDist <= 2.35 {
+            // 纯 LiDAR 兜底：哪怕 OWL 未命中，只要正前 <=2.35m 有明显横向挡路且两侧有一边更空，立刻毫秒报出！
+            let lD = zoneDepth.leftMeters ?? 5.0
+            let rD = zoneDepth.rightMeters ?? 5.0
+            if max(lD, rD) - cDist >= 0.65 {
+                let bypass = lD >= rD ? "左侧较空可绕" : "右侧较空可绕"
+                if shouldAnnounceCruiseEvent(key: "lidar_front_block", now: now, cooldown: 5.0) {
+                    let warn = String(format: "正前%.1f米有较大遮挡，%@", cDist, bypass)
+                    assistantMessage = "🚧 \(warn)"
+                    lastSpokenAnnouncementForFeedback = warn
+                    speechEngine.speak(warn, interrupt: true)
+                    return
+                }
+            }
+        }
+
+        // 2c. P0-4 斑马线最高优先瞬时提醒（硬负样本压制后高置信度直接报，不错过过街斑马线！）
+        if let zebra = hazardHits.first(where: { $0.label == "斑马线" && $0.score >= 0.40 && $0.normalizedRect.midY >= 0.28 }) {
+            if shouldAnnounceCruiseEvent(key: "zebra_crosswalk", now: now, cooldown: 12.0) {
+                let dir = zebra.normalizedRect.midX < 0.34 ? "左前方" : (zebra.normalizedRect.midX > 0.66 ? "右前方" : "前方")
+                let spoken = "\(dir)有斑马线，注意左右来车"
+                assistantMessage = "🚶 \(spoken)"
+                lastSpokenAnnouncementForFeedback = spoken
+                speechEngine.speak(spoken, interrupt: true)
+                let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(
+                    pixelBuffer: packet.pixelBuffer,
+                    boxes: [.init(normalizedRect: zebra.normalizedRect, label: "斑马线 \(Int(zebra.score * 100))%", accepted: true)],
+                    tag: "cruise_zebra"
+                )
+                ScanDebugLogger.shared.logEvent(type: "cruise_zebra_alert", details: [
+                    "score": Double(zebra.score), "dir": dir, "imageFile": img
+                ])
+                return
+            }
+        }
+
         // 3. P0-3 三级指示牌/告示牌/门牌路由（绝不白名单乱砍景点与楼号，并能读图形箭头 + 长告示主动询问！）
         if let signageAction = classifyCruiseSignage(from: ocrBoxes) {
             switch signageAction {
@@ -2278,18 +2345,16 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }
 
-        // 4. P0-1 彻底根治“瞎报左右有路障/斑马线/红绿灯”：
-        // 绝不再直接裸播 OWL-v2 静态框标签！OWL 命中高置信度具体障碍/地标（>=0.36）只作为触发线索，
-        // 连同近距 LiDAR 障碍一起送给 2B 验真并说出【真实物体名称 + 左右方位 + 距离】，假框则保持静音！
+        // 4. P0-3 极速事件巡航节拍（1.2s 有障 / 2.0s 常规 + 480px LFM3 ~0.5s + 新障碍直接打断播报，彻底告别“走过才报”！）
         let owlStaticCue = hazardHits.first(where: { !$0.isMovingThreat && $0.score >= 0.36 })
         let movedDist = lastCruiseVLMPosition.map { simd_distance($0, posNow) } ?? 99.0
         let turnedDeg = lastCruiseVLMForward.map { Self.angleDegrees(between: $0, and: fwdNow) } ?? 99.0
-        let hasNearObstacle = (zoneDepth.centerMeters ?? 9.0) <= 2.2
+        let hasNearObstacle = (zoneDepth.centerMeters ?? 9.0) <= 2.6
         let hasInterestingOCR = !ocrBoxes.isEmpty
-        let minVLMInterval: TimeInterval = (owlStaticCue != nil || hasNearObstacle) ? 2.8 : 4.2
+        let minVLMInterval: TimeInterval = (owlStaticCue != nil || hasNearObstacle) ? 1.2 : 2.0
         let shouldRun2B = hasAnyModelReady
             && now.timeIntervalSince(lastCruiseVLMTime) >= minVLMInterval
-            && (owlStaticCue != nil || movedDist >= 2.2 || turnedDeg >= 28.0 || hasNearObstacle || hasInterestingOCR)
+            && (owlStaticCue != nil || movedDist >= 1.4 || turnedDeg >= 22.0 || hasNearObstacle || hasInterestingOCR)
 
         guard shouldRun2B else {
             if isTestRetentionMode && now.timeIntervalSince(lastCruiseVLMTime) >= 5.0 {
@@ -2311,17 +2376,17 @@ final class BlindRadarViewModel: ObservableObject {
         let cueHint: String = {
             guard let cue = owlStaticCue else { return "" }
             let dir = cue.normalizedRect.midX < 0.35 ? "左侧" : (cue.normalizedRect.midX > 0.65 ? "右侧" : "前方")
-            return "重点核查画面\(dir)是否真有需要避让的具体障碍物或地标，务必说出真实具体名称（绝不空泛只说“路障”），如果是普通墙面或砖路则忽略。"
+            return "重点核查画面\(dir)是否真有障碍物或斑马线，按方位+大小+距离+绕行侧简报，普通墙面或树影则回“无”。"
         }()
 
         isAnsweringScene = true
         let ctx = SceneQAContext(
-            question: "巡航事件筛查：有真实障碍物（报具体物名+左中右）、岔路口、电梯口、楼栋门牌或马路对面店名才简短报一句，无事只回“无”。\(cueHint)",
+            question: "巡航避障筛查：先近后远，有斑马线、挡路障碍（方位+大小+距离+绕行侧）、台阶坑洼或关键大店名才简报一句，无事只回“无”。\(cueHint)",
             searchTarget: nil,
             currentFrame: packet.pixelBuffer,
             zoneDepth: zoneDepth,
             ocrLines: lastCruiseOCRStrings,
-            scanTier: .balanced,
+            scanTier: .fast,
             inspectMode: .eventCruise(environment: preferredSceneEnvironment)
         )
         let rawAns: String
@@ -2335,13 +2400,13 @@ final class BlindRadarViewModel: ObservableObject {
 
         let cleaned = rawAns
             .replacingOccurrences(of: #"^🧠\[[^\]]+\]\s*"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: "[", with: "")
-            .replacingOccurrences(of: "]", with: "")
+            .replacingOccurrences(of: #"\[[^\]]{1,18}\]"#, with: "", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let quietReplies: Set<String> = ["无", "无。", "没有", "安全", "畅通", "通道畅通", "前方通道畅通", "无障碍", "前方无障碍"]
         let isSilent = cleaned.isEmpty
             || quietReplies.contains(cleaned)
-            || (cleaned.count <= 10 && (cleaned.contains("畅通") || cleaned.contains("无障碍")) && !cleaned.contains("牌") && !cleaned.contains("门"))
+            || cleaned.contains("树影")
+            || (cleaned.count <= 10 && (cleaned.contains("畅通") || cleaned.contains("无障碍")) && !cleaned.contains("牌") && !cleaned.contains("门") && !cleaned.contains("斑马线"))
 
         let img = ScanDebugLogger.shared.saveAnnotatedSnapshot(pixelBuffer: packet.pixelBuffer, boxes: [], tag: isSilent ? "cruise_silent" : "cruise_event")
         ScanDebugLogger.shared.logEvent(type: "cruise_vlm_step", details: [
@@ -2353,10 +2418,11 @@ final class BlindRadarViewModel: ObservableObject {
             "imageFile": img
         ])
 
-        if !isSilent && shouldAnnounceCruiseEvent(key: "vlm_\(Self.normalizeText(cleaned))", now: now, cooldown: 15.0) {
+        if !isSilent && shouldAnnounceCruiseEvent(key: "vlm_\(Self.normalizeText(cleaned))", now: now, cooldown: 8.5) {
             assistantMessage = "🧭 巡航提醒：\(cleaned)"
             lastSpokenAnnouncementForFeedback = cleaned
-            speechEngine.speak(cleaned, interrupt: false)
+            // P0-3：巡航新事件立即打断过时的上一句，绝不排队滞后！
+            speechEngine.speak(cleaned, interrupt: true)
         }
     }
 
@@ -2407,17 +2473,24 @@ final class BlindRadarViewModel: ObservableObject {
             }
         }
 
-        // 3. 多行指引牌 / 景区方向牌 / 酒店楼栋牌（4号楼）/ 商铺饭店牌
+        // 3. P1-5 严格隔离「真方向/楼栋指示牌」与「普通街边餐饮/商铺菜单招牌」：
+        // 只有明确命中导向箭头或公共导视词才进入 .directionalSign（箭头读图），
+        // 严禁把“潮汕肠粉/沙县小吃/鲜牛肉”菜单招牌塞给箭头提示词诱发幻觉！
+        let shopMenuMarkers = [
+            "肠粉", "汤粉", "荡粉", "蒸饭", "小吃", "牛肉", "海鲜", "饭店", "餐饮", "砂锅粥",
+            "火锅", "烧烤", "老字号", "早午晚餐", "大生蚝", "元/斤", "元/个", "元/份", "特价", "菜单"
+        ]
+        let isLikelyShopMenu = shopMenuMarkers.contains(where: { joinedAll.contains($0) })
         let dirMarkers = [
-            "←", "→", "↑", "↓", "<", ">", "《", "》", "◀", "▶",
+            "←", "→", "↑", "↓", "◀", "▶",
             "大堂", "lobby", "大厅", "前台", "reception", "电梯", "elevator", "出口", "exit", "入口",
-            "卫生间", "洗手间", "wc", "楼梯", "餐厅", "乐园", "沙滩", "beach", "停车场", "号楼", "栋", "座",
-            "饭店", "海鲜", "超市", "药店", "银行", "医院", "门诊", "安检", "候车", "登机"
+            "卫生间", "洗手间", "wc", "楼梯", "乐园", "沙滩", "beach", "停车场", "号楼", "栋",
+            "安检", "候车", "登机", "站台", "方向", "指路", "导览"
         ]
         let lowerJoined = joinedAll.lowercased()
         let hasDirKeyword = dirMarkers.contains(where: { lowerJoined.contains($0) })
         let hasBuildingNum = joinedAll.range(of: #"\d+\s*号楼"#, options: .regularExpression) != nil
-        if hasDirKeyword || hasBuildingNum || validLines.count >= 3 {
+        if (hasDirKeyword || hasBuildingNum) && !isLikelyShopMenu {
             let keyText = Self.normalizeText(allTexts.prefix(4).joined())
             guard keyText.count >= 2 else { return nil }
             return .directionalSign(dir: avgDir, dedupKey: "sign_\(keyText.prefix(20))", allLines: allTexts)
@@ -3369,9 +3442,9 @@ final class BlindRadarViewModel: ObservableObject {
             else if rawClause.contains("[车库/电梯/通道]") { self.detectedEnvironmentBadge = "车库/电梯/通道" }
             else if rawClause.contains("[室外道路]") || rawClause.contains("[室外户外]") { self.detectedEnvironmentBadge = "室外道路" }
 
+            // P0-1：绝不把 [室外道路]/[商场/超市/餐厅] 这类内部场景标签念给用户听，只剥离后播报正文！
             let spoken = rawClause
-                .replacingOccurrences(of: "[", with: "")
-                .replacingOccurrences(of: "]", with: "")
+                .replacingOccurrences(of: #"\[[^\]]{1,18}\]"#, with: "", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let norm = Self.normalizeText(spoken)
             guard !norm.isEmpty else { return }
@@ -3382,6 +3455,7 @@ final class BlindRadarViewModel: ObservableObject {
             }
             self.lastSpokenContentNorm = norm
             self.lastSpokenContentTime = Date()
+            self.lastSpokenAnnouncementForFeedback = spoken
             self.speechEngine.speak(spoken, interrupt: firstClause)
             firstClause = false
         }

@@ -22,12 +22,13 @@ final class OWLv2CoreMLDetector {
         let embedding: [Float]          // 该候选框对应的 512 维 L2 归一化视觉特征向量（用于离线/云端纠错与动态样本库）
     }
 
-    /// 室外/酒店楼道 1.8 秒自动巡航单帧多目标极速扫描命中结果（单次 ANE 前向同步扫全套交通危险与通道地标！）
+    /// 室外/酒店楼道自动巡航单帧多目标极速扫描命中结果（单次 ANE 前向同步扫全套交通危险、大遮挡与斑马线！）
     struct CruiseHazardHit {
         let label: String
         let normalizedRect: CGRect
         let score: Float
-        let isMovingThreat: Bool        // 汽车 / 电动车 / 自行车（用于单目膨胀率 TTC 迎面来车预测）
+        let isMovingThreat: Bool        // 汽车 / 电动车 / 行人（用于单目膨胀率 TTC 迎面来车预测）
+        let isLargeBlocker: Bool        // 横挡或大面积占据行进路径的障碍物（汽车/护栏/石墩/电动车/推车）
         let embedding: [Float]
     }
 
@@ -435,20 +436,23 @@ final class OWLv2CoreMLDetector {
     private func runCruiseHazardsSync(pixelBuffer: CVPixelBuffer) -> (hits: [CruiseHazardHit], latencyMs: Int) {
         guard let model = mlModel, !queryEmbeddings.isEmpty else { return ([], 0) }
         let start = CFAbsoluteTimeGetCurrent()
-        // P0-1 & P0-5 修复：
-        // 1) 把“行人”加入动态靠近追踪（补上迎面行人提醒）；
-        // 2) 彻底剔除空泛易乱框大理石墙的“路障”类，只留具体物理对象；
-        // 3) 补齐 neg_indices 硬负样本压制 + 抬高置信度门槛，绝不再把砖路框成斑马线、把门禁盒框成红绿灯！
-        let movingTargets: Set<String> = ["汽车", "电动车", "自行车", "摩托车", "公交车", "行人"]
+        // 向量词表优化（2026-12-29 路测升级）：
+        // 1) 按 canonical 去重，避免“电动车/自行车”等别名重复推理；
+        // 2) 拆分“石墩 / 护栏 / 排水沟”独立高纯度向量 + 强化斑马线/红绿灯/汽车硬负样本压制；
+        // 3) 同步计算 isLargeBlocker（横挡人行道/占画面大篇幅障碍物）供巡航 0.25s 抢先预警！
+        let movingTargets: Set<String> = ["汽车", "电动车", "行人"]
+        let blockerTargets: Set<String> = ["汽车", "电动车", "护栏", "石墩", "行李推车", "推车"]
         let cruiseTargets: [String] = [
-            "汽车", "电动车", "自行车", "行人",
-            "红绿灯", "斑马线", "电梯", "楼梯", "安全出口", "玻璃门",
-            "推车", "锥桶", "柱子"
+            "汽车", "电动车", "行人",
+            "斑马线", "红绿灯", "石墩", "护栏", "排水沟",
+            "台阶", "电梯", "安全出口", "自动门", "行李推车"
         ]
         var qRows: [Int] = []
+        var seenCanonicals = Set<String>()
         var entryRowRanges: [(entry: VocabFile.Entry, posStart: Int, posCount: Int, negStart: Int, negCount: Int)] = []
         for t in cruiseTargets {
-            if let e = matchEntry(for: t), !e.pos_indices.isEmpty {
+            if let e = matchEntry(for: t), !e.pos_indices.isEmpty, !seenCanonicals.contains(e.canonical) {
+                seenCanonicals.insert(e.canonical)
                 let ps = qRows.count
                 qRows.append(contentsOf: e.pos_indices)
                 let ns = qRows.count
@@ -551,11 +555,17 @@ final class OWLv2CoreMLDetector {
                     bestRect = CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
                 }
                 if bestIdx >= 0 {
+                    let inPath = bestRect.midX >= 0.16 && bestRect.midX <= 0.84 && bestRect.maxY >= 0.32
+                    let area = bestRect.width * bestRect.height
+                    let isBlocker = blockerTargets.contains(item.entry.canonical)
+                        && inPath
+                        && (bestRect.width >= 0.34 || area >= 0.13)
                     hits.append(CruiseHazardHit(
                         label: item.entry.canonical,
                         normalizedRect: bestRect,
                         score: bestProb,
                         isMovingThreat: isThreat,
+                        isLargeBlocker: isBlocker,
                         embedding: []
                     ))
                 }
